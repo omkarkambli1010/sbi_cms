@@ -54,7 +54,7 @@ export default function SeoScreen({ slug, pageLabel }: { slug: string; pageLabel
       <header className={styles.head}>
         <div className={styles.headText}>
           <p className={styles.trail}>
-            <Link href={`/dashboard/pages/${slug}`}>{pageLabel}</Link>
+            <Link href={slug === "home" ? "/dashboard/seo" : `/dashboard/pages/${slug}`}>{pageLabel}</Link>
           </p>
           <h1>SEO</h1>
         </div>
