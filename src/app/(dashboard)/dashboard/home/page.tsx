@@ -9,7 +9,7 @@ export default function HomeHubPage() {
       <header className={styles.head}>
         <h1>Home page</h1>
         <p className={styles.lede}>
-          The fifteen sections a visitor scrolls through, in order. Drag a section to move it,
+          The sections a visitor scrolls through, in order. Drag a section to move it,
           hide one to take it off the page without deleting anything, or open one to edit what it
           says.
         </p>

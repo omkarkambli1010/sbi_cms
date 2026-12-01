@@ -27,7 +27,7 @@ BEGIN
     SELECT p.slug AS page, s.section_key AS key, s.id AS section_id
       FROM cms.page_sections s
       JOIN cms.pages p ON p.id = s.page_id
-     WHERE p.slug IN ('about', 'leadership', 'sector')
+     WHERE p.slug IN ('about', 'leadership' /* , 'sector' — Sprint 2 */)
        AND s.section_key IN ('faq', 'app-promo', 'sticky-nudge', 'research')
   LOOP
     v_home := cms.section_id_for('home', v_target.key);

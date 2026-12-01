@@ -1,5 +1,8 @@
 # Setting this up on another machine
 
+> **For the database, follow [PGADMIN.md](./PGADMIN.md).** It is current and
+> copy-paste ready. The database steps and figures below are out of date.
+
 Step by step, from an empty machine to a running CMS with the marketing site
 reading from it. Written for PostgreSQL managed through pgAdmin and a normal
 git remote.

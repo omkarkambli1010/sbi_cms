@@ -29,6 +29,9 @@
 export type FieldKind =
   | "text"
   | "textarea"
+  /* Bold, italic, links and bullet lists, written as light markup. No HTML is
+     ever stored; see src/lib/richText.ts. */
+  | "richtext"
   | "lines"
   | "slug"
   /* A link. Validated for scheme, not just length: a `javascript:` href
@@ -87,6 +90,18 @@ export interface CollectionDef {
   readonly updateArgs: readonly string[];
   /** Extra verbs beyond the seven, e.g. news's single lead item. */
   readonly extraActions?: readonly string[];
+  /** Set when the page shows only the first `limit` active rows, in list
+   *  order. The dashboard then shows each row's place instead of a plain
+   *  on/off state. */
+  readonly onPage?: OnPage;
+}
+
+export interface OnPage {
+  readonly limit: number;
+  /** The first row renders as the large card. */
+  readonly leadFirst?: boolean;
+  /** Said above the list, so the rule is known before it is hit. */
+  readonly note: string;
 }
 
 export interface SectionDef {
@@ -109,6 +124,7 @@ const f = {
   href: { name: "href", label: "Link", kind: "href" },
   ctaLabel: { name: "cta_label", label: "Button label", kind: "text" },
   ctaHref: { name: "cta_href", label: "Button link", kind: "href" },
+  ctaNewTab: { name: "cta_new_tab", label: "Open link in a new window", kind: "boolean" },
 } as const satisfies Record<string, FieldDef>;
 
 /* --- the folds ------------------------------------------------------------ */
@@ -121,7 +137,7 @@ const HERO: SectionDef = {
   collections: [
     {
       key: "lines",
-      label: "Rotating lines",
+      label: "Sub-heading (rotating)",
       fnPrefix: "hero_line",
       parent: "hero",
       fields: [
@@ -133,7 +149,7 @@ const HERO: SectionDef = {
     },
     {
       key: "kpis",
-      label: "KPI tiles",
+      label: "Banner cards",
       fnPrefix: "hero_kpi",
       parent: "hero",
       fields: [
@@ -164,34 +180,38 @@ const HERO: SectionDef = {
   ],
 };
 
-const MARKET_PULSE: SectionDef = {
-  key: "market-pulse",
-  label: "Market Pulse",
-  hasBlock: true,
-  collections: [
-    {
-      key: "tickers",
-      label: "Ticker rows",
-      fnPrefix: "ticker",
-      parent: "section",
-      fields: [
-        { name: "name", label: "Instrument", kind: "text", required: true },
-        { name: "price", label: "Price", kind: "text" },
-        { name: "change", label: "Change", kind: "text" },
-        {
-          name: "direction",
-          label: "Direction",
-          kind: "select",
-          options: ["up", "down"],
-          required: true,
-          help: "Chooses the up or down caret.",
-        },
-      ],
-      createArgs: ["name", "price", "change", "direction", DISPLAY_ORDER],
-      updateArgs: ["name", "price", "change", "direction"],
-    },
-  ],
-};
+/* Not managed in the CMS for now: the website's frontend binds this data
+   straight from the CMOTS API. To bring it back, uncomment this block and its
+   two entries further down, make cms.section_in_cms() (migration 021) allow
+   the key again, and run `node scripts/sync-registry.mjs`. */
+// const MARKET_PULSE: SectionDef = {
+//   key: "market-pulse",
+//   label: "Market Pulse",
+//   hasBlock: true,
+//   collections: [
+//     {
+//       key: "tickers",
+//       label: "Ticker rows",
+//       fnPrefix: "ticker",
+//       parent: "section",
+//       fields: [
+//         { name: "name", label: "Instrument", kind: "text", required: true },
+//         { name: "price", label: "Price", kind: "text" },
+//         { name: "change", label: "Change", kind: "text" },
+//         {
+//           name: "direction",
+//           label: "Direction",
+//           kind: "select",
+//           options: ["up", "down"],
+//           required: true,
+//           help: "Chooses the up or down caret.",
+//         },
+//       ],
+//       createArgs: ["name", "price", "change", "direction", DISPLAY_ORDER],
+//       updateArgs: ["name", "price", "change", "direction"],
+//     },
+//   ],
+// };
 
 const BENTO: SectionDef = {
   key: "bento",
@@ -203,11 +223,15 @@ const BENTO: SectionDef = {
       label: "Cards",
       fnPrefix: "bento_card",
       parent: "section",
+      onPage: {
+        limit: 4,
+        note: "The page shows the first 4 active cards in this order, and card size follows position. To swap a card, show the new one first, then hide the old one.",
+      },
       fields: [
         { name: "card_key", label: "Key", kind: "slug", required: true },
         {
           name: "title_lines",
-          label: "Title lines",
+          label: "Card text (H3)",
           kind: "lines",
           help: "The design breaks these deliberately — one line per row.",
         },
@@ -300,72 +324,76 @@ function tabsCollection(withTransition = false): CollectionDef {
   };
 }
 
-const IPOS: SectionDef = {
-  key: "ipos",
-  label: "IPOs",
-  hasBlock: true,
-  collections: [
-    tabsCollection(),
-    {
-      key: "items",
-      label: "IPOs",
-      fnPrefix: "ipo",
-      parent: "tab",
-      fields: [
-        { name: "name", label: "Company", kind: "text", required: true },
-        { name: "status", label: "Status", kind: "text" },
-        { name: "date_range", label: "Date range", kind: "text" },
-        { name: "price_band", label: "Price band", kind: "text" },
-        { name: "issue_size", label: "Issue size", kind: "text" },
-        { name: "min_investment", label: "Minimum investment", kind: "text" },
-        { name: "min_investment_unit", label: "Minimum investment unit", kind: "text" },
-        { name: "listing_note", label: "Listing note", kind: "text" },
-        { name: "listing_date", label: "Listing date", kind: "text" },
-        { name: "closing_note", label: "Closing note", kind: "text" },
-        { name: "closing_date", label: "Closing date", kind: "text" },
-        { name: "apply_label", label: "Apply button", kind: "text" },
-        { name: "know_more_label", label: "Know more button", kind: "text" },
-        { name: "apply_href", label: "Apply link", kind: "href" },
-        { name: "know_more_href", label: "Know more link", kind: "href" },
-      ],
-      createArgs: [
-        "name",
-        "status",
-        "date_range",
-        "price_band",
-        "issue_size",
-        "min_investment",
-        "min_investment_unit",
-        "listing_note",
-        "listing_date",
-        "closing_note",
-        "closing_date",
-        "apply_label",
-        "know_more_label",
-        "apply_href",
-        "know_more_href",
-        DISPLAY_ORDER,
-      ],
-      updateArgs: [
-        "name",
-        "status",
-        "date_range",
-        "price_band",
-        "issue_size",
-        "min_investment",
-        "min_investment_unit",
-        "listing_note",
-        "listing_date",
-        "closing_note",
-        "closing_date",
-        "apply_label",
-        "know_more_label",
-        "apply_href",
-        "know_more_href",
-      ],
-    },
-  ],
-};
+/* Not managed in the CMS for now: the website's frontend binds this data
+   straight from the CMOTS API. To bring it back, uncomment this block and its
+   two entries further down, make cms.section_in_cms() (migration 021) allow
+   the key again, and run `node scripts/sync-registry.mjs`. */
+// const IPOS: SectionDef = {
+//   key: "ipos",
+//   label: "IPOs",
+//   hasBlock: true,
+//   collections: [
+//     tabsCollection(),
+//     {
+//       key: "items",
+//       label: "IPOs",
+//       fnPrefix: "ipo",
+//       parent: "tab",
+//       fields: [
+//         { name: "name", label: "Company", kind: "text", required: true },
+//         { name: "status", label: "Status", kind: "text" },
+//         { name: "date_range", label: "Date range", kind: "text" },
+//         { name: "price_band", label: "Price band", kind: "text" },
+//         { name: "issue_size", label: "Issue size", kind: "text" },
+//         { name: "min_investment", label: "Minimum investment", kind: "text" },
+//         { name: "min_investment_unit", label: "Minimum investment unit", kind: "text" },
+//         { name: "listing_note", label: "Listing note", kind: "text" },
+//         { name: "listing_date", label: "Listing date", kind: "text" },
+//         { name: "closing_note", label: "Closing note", kind: "text" },
+//         { name: "closing_date", label: "Closing date", kind: "text" },
+//         { name: "apply_label", label: "Apply button", kind: "text" },
+//         { name: "know_more_label", label: "Know more button", kind: "text" },
+//         { name: "apply_href", label: "Apply link", kind: "href" },
+//         { name: "know_more_href", label: "Know more link", kind: "href" },
+//       ],
+//       createArgs: [
+//         "name",
+//         "status",
+//         "date_range",
+//         "price_band",
+//         "issue_size",
+//         "min_investment",
+//         "min_investment_unit",
+//         "listing_note",
+//         "listing_date",
+//         "closing_note",
+//         "closing_date",
+//         "apply_label",
+//         "know_more_label",
+//         "apply_href",
+//         "know_more_href",
+//         DISPLAY_ORDER,
+//       ],
+//       updateArgs: [
+//         "name",
+//         "status",
+//         "date_range",
+//         "price_band",
+//         "issue_size",
+//         "min_investment",
+//         "min_investment_unit",
+//         "listing_note",
+//         "listing_date",
+//         "closing_note",
+//         "closing_date",
+//         "apply_label",
+//         "know_more_label",
+//         "apply_href",
+//         "know_more_href",
+//       ],
+//     },
+//   ],
+// };
 
 const OFFERINGS: SectionDef = {
   key: "offerings",
@@ -392,6 +420,7 @@ const OFFERINGS: SectionDef = {
         f.ctaLabel,
         { name: "cta_label_mobile", label: "Button label (mobile)", kind: "text" },
         f.ctaHref,
+        f.ctaNewTab,
         {
           name: "mobile_order",
           label: "Mobile order",
@@ -414,6 +443,7 @@ const OFFERINGS: SectionDef = {
         "art_media_id",
         "art_mobile_media_id",
         DISPLAY_ORDER,
+        "cta_new_tab",
       ],
       updateArgs: [
         "title",
@@ -426,6 +456,7 @@ const OFFERINGS: SectionDef = {
         "mobile_order",
         "art_media_id",
         "art_mobile_media_id",
+        "cta_new_tab",
       ],
     },
   ],
@@ -447,10 +478,20 @@ const PURPOSE: SectionDef = {
         f.lede,
         f.ctaLabel,
         f.ctaHref,
+        f.ctaNewTab,
         { name: "art_media_id", label: "Artwork", kind: "media" },
       ],
-      createArgs: ["slug", "title", "lede", "cta_label", "cta_href", "art_media_id", DISPLAY_ORDER],
-      updateArgs: ["title", "lede", "cta_label", "cta_href", "art_media_id"],
+      createArgs: [
+        "slug",
+        "title",
+        "lede",
+        "cta_label",
+        "cta_href",
+        "art_media_id",
+        DISPLAY_ORDER,
+        "cta_new_tab",
+      ],
+      updateArgs: ["title", "lede", "cta_label", "cta_href", "art_media_id", "cta_new_tab"],
     },
     {
       key: "points",
@@ -514,11 +555,10 @@ const RESEARCH: SectionDef = {
       fnPrefix: "research",
       parent: "tab",
       fields: [
-        f.title,
+        { ...f.title, label: "Report name" },
         { name: "kind", label: "Report type", kind: "text" },
-        { name: "published_on", label: "Published", kind: "date" },
         f.href,
-        { name: "cover_media_id", label: "Cover", kind: "media" },
+        { name: "cover_media_id", label: "Thumbnail", kind: "media" },
       ],
       createArgs: ["title", "kind", "published_on", "href", "cover_media_id", DISPLAY_ORDER],
       updateArgs: ["title", "kind", "published_on", "href", "cover_media_id"],
@@ -536,18 +576,22 @@ const NEWS: SectionDef = {
       label: "Stories",
       fnPrefix: "news",
       parent: "section",
+      onPage: {
+        limit: 4,
+        leadFirst: true,
+        note: "Feature a story to put it on the home page, and drag to rank it. Rank 1 is the large card; ranks 2 to 4 are the small cards beside it.",
+      },
       fields: [
         f.title,
         { name: "published_label", label: "Timestamp", kind: "text", help: "Printed as written." },
         f.href,
         { name: "image_media_id", label: "Image", kind: "media" },
       ],
-      /* is_lead is set through news_set_lead, which demotes the previous lead
-         in the same statement. A plain boolean field would let two rows claim
-         the lead slot. */
+      /* is_lead is no longer chosen: the first featured story is the lead. The
+         argument remains because news_create still takes it; the API fills it
+         in. */
       createArgs: ["title", "published_label", "href", "is_lead", "image_media_id", DISPLAY_ORDER],
       updateArgs: ["title", "published_label", "href", "image_media_id"],
-      extraActions: ["set_lead"],
     },
   ],
 };
@@ -659,7 +703,7 @@ const FAQ: SectionDef = {
       parent: "section",
       fields: [
         { name: "question", label: "Question", kind: "text", required: true },
-        { name: "answer", label: "Answer", kind: "textarea" },
+        { name: "answer", label: "Answer", kind: "richtext" },
       ],
       createArgs: ["question", "answer", DISPLAY_ORDER],
       updateArgs: ["question", "answer"],
@@ -725,14 +769,14 @@ const STICKY_NUDGE: SectionDef = {
   collections: [],
 };
 
-/* --- the fifteen folds, in page order ------------------------------------- */
+/* --- the folds, in page order ---------------------------------------------- */
 
 export const SECTIONS: Record<string, SectionDef> = Object.fromEntries(
   [
     HERO,
-    MARKET_PULSE,
+    // MARKET_PULSE, — bound from CMOTS on the frontend
     BENTO,
-    IPOS,
+    // IPOS, — bound from CMOTS on the frontend
     OFFERINGS,
     PURPOSE,
     PLATFORM,
@@ -749,9 +793,9 @@ export const SECTIONS: Record<string, SectionDef> = Object.fromEntries(
 
 export const SECTION_ORDER: readonly string[] = [
   "hero",
-  "market-pulse",
+  // "market-pulse",
   "bento",
-  "ipos",
+  // "ipos",
   "offerings",
   "purpose",
   "platform",
@@ -867,12 +911,12 @@ export const BLOCK_FIELDS: readonly FieldDef[] = [
 
 /** `hero_sections` — the fold with its own table rather than a shared shell. */
 export const HERO_FIELDS: readonly FieldDef[] = [
-  { name: "title_lead", label: "Opening words", kind: "text", help: "The fixed run before the rotating claim." },
-  { name: "subtext_line_1", label: "Subtext, first line", kind: "text" },
-  { name: "subtext_line_2", label: "Subtext, second line", kind: "text" },
-  { name: "watermark_left", label: "Left watermark", kind: "text" },
-  { name: "watermark_right", label: "Right watermark", kind: "text" },
-  { name: "mockup_media_id", label: "Phone mockup", kind: "media" },
+  { name: "title_lead", label: "Hero banner header (H1)", kind: "text", help: "The fixed words before the rotating sub-heading." },
+  { name: "subtext_line_1", label: "Hero banner text, first line", kind: "text" },
+  { name: "subtext_line_2", label: "Hero banner text, second line", kind: "text" },
+  { name: "watermark_left", label: "Hero banner blur text, left", kind: "text" },
+  { name: "watermark_right", label: "Hero banner blur text, right", kind: "text" },
+  { name: "mockup_media_id", label: "Centre image / GIF", kind: "media" },
   { name: "form_name_label", label: "Name label", kind: "text" },
   { name: "form_name_placeholder", label: "Name placeholder", kind: "text" },
   { name: "form_mobile_label", label: "Mobile label", kind: "text" },
@@ -909,7 +953,7 @@ export function resolveSection(section: string): SectionDef | null {
 /**
  * The single gate between a URL and a stored-function name.
  *
- * `home` is accepted for the fifteen folds and `footer` for the collections
+ * `home` is accepted for the home folds and `footer` for the collections
  * that hang off no fold, so both travel the same route handlers.
  */
 export function resolveCollection(section: string, collection: string): CollectionDef | null {

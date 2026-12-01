@@ -121,3 +121,35 @@
 .addLine {
   align-self: flex-start;
 }
+
+/* --- rich text ------------------------------------------------------------ */
+
+.tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 13px;
+  border-radius: var(--r-8);
+  border: 1px dashed var(--glass-edge);
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.preview ul {
+  margin: 0;
+  padding-left: 20px;
+  list-style: disc;
+}
+
+.preview a {
+  color: var(--brand);
+  text-decoration: underline;
+}

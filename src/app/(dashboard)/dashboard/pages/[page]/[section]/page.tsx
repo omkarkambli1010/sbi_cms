@@ -25,10 +25,10 @@ export async function generateMetadata({ params }: Params) {
 
 /**
  * One route for every section of every inner page. A section stored generically
- * is described by pages.ts; a home fold reused on the page (the FAQ, the app
- * promo, the sticky nudge, the research reports) is edited through its
- * registry.ts definition, with the page named so the API reads this page's
- * rows rather than the home page's.
+ * is described by pages.ts; a home fold reused on the page (the FAQ, the
+ * sticky nudge, the research reports) is edited through its registry.ts
+ * definition, with the page named so the API reads this page's rows rather
+ * than the home page's. The app promo is the exception: it is shared.
  */
 export default async function PageSectionScreen({ params }: Params) {
   const { page, section } = await params;
@@ -42,5 +42,19 @@ export default async function PageSectionScreen({ params }: Params) {
 
   const shared = resolveSection(section);
   if (!shared) notFound();
+
+  /* Stop Scrolling has one copy, the home page's, which the public payload
+     serves to every page. Editing it from here edits that copy. */
+  if (section === "app-promo") {
+    return (
+      <SectionScreen
+        def={shared}
+        pageLabel={def.label}
+        backHref={`/dashboard/pages/${page}`}
+        notice="Shared: what you save here appears on every page that has this section. Whether this page shows it is still set on the page's own section list."
+      />
+    );
+  }
+
   return <SectionScreen def={shared} page={page} pageLabel={def.label} />;
 }

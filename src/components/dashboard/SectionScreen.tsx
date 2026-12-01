@@ -31,6 +31,11 @@ interface SectionScreenProps {
    *  FAQ, the app promo …) is edited through the same screen with its page. */
   page?: string;
   pageLabel?: string;
+  /** Where the breadcrumb leads, when the content being edited belongs to a
+   *  different page than the one the editor came from. */
+  backHref?: string;
+  /** Said under the heading, e.g. that this copy is shared by every page. */
+  notice?: string;
 }
 
 interface SectionPayload {
@@ -38,8 +43,14 @@ interface SectionPayload {
   singleton: Record<string, unknown> | null;
 }
 
-export default function SectionScreen({ def, page = "home", pageLabel }: SectionScreenProps) {
-  const pageHref = page === "home" ? "/dashboard/home" : `/dashboard/pages/${page}`;
+export default function SectionScreen({
+  def,
+  page = "home",
+  pageLabel,
+  backHref,
+  notice,
+}: SectionScreenProps) {
+  const pageHref = backHref ?? (page === "home" ? "/dashboard/home" : `/dashboard/pages/${page}`);
   const tabs = [{ key: "section", label: "Section" }, ...def.collections];
 
   const [tab, setTab] = useState(tabs[0].key);
@@ -78,6 +89,7 @@ export default function SectionScreen({ def, page = "home", pageLabel }: Section
             <Link href={pageHref}>{pageLabel ?? "Home page"}</Link>
           </p>
           <h1>{def.label}</h1>
+          {notice ? <p className={styles.headNote}>{notice}</p> : null}
         </div>
       </header>
 
@@ -138,7 +150,7 @@ function ShellForm({
         fields={HERO_FIELDS}
         initial={hero}
         hidden={{ id: hero.id }}
-        note="The rotating claim and the KPI tiles are on their own tabs — this is everything around them."
+        note="The rotating sub-heading and the banner cards are on their own tabs — this is everything around them."
       />
     );
   }

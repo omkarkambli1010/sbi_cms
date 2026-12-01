@@ -33,6 +33,11 @@ pending · ⬜ inventoried, not yet implemented.
 | Canonical URL, robots | not present today | SEO Management | `cms.seo_metadata` | as above | as above | ✅ |
 | Open Graph title/description/image | not present today | SEO Management | `cms.seo_metadata` + `media_assets` | as above | as above | ✅ |
 
+> **Market Pulse and IPOs are not CMS content for now.** The website's frontend
+> binds them straight from the CMOTS API. Their definitions are commented out in
+> `registry.ts` and hidden by `cms.section_in_cms()` (migration 021). Stored rows
+> are kept.
+
 ## 3. Hero fold
 
 | Website element | Source today | CMS screen | Table | Procedure | API | Status |

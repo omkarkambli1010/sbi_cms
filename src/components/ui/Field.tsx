@@ -5,6 +5,7 @@ import { useId } from "react";
 import type { FieldDef } from "@/server/cms/registry";
 
 import MediaPicker from "./MediaPicker";
+import RichTextInput from "./RichTextInput";
 import styles from "./field.module.css";
 
 /**
@@ -53,6 +54,16 @@ export default function Field({ field, value, error, onChange }: FieldProps) {
           aria-describedby={describedBy || undefined}
           aria-invalid={error ? true : undefined}
           onChange={(event) => set(event.target.value)}
+        />
+      ) : null}
+
+      {field.kind === "richtext" ? (
+        <RichTextInput
+          id={id}
+          value={typeof value === "string" ? value : ""}
+          invalid={Boolean(error)}
+          describedBy={describedBy}
+          onChange={set}
         />
       ) : null}
 

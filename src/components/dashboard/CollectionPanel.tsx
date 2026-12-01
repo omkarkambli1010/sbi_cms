@@ -7,7 +7,7 @@ import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
 import { useToast } from "@/components/ui/Toast";
 import { useReorder } from "@/components/ui/useReorder";
 import { api, ApiError } from "@/lib/apiClient";
-import type { CollectionDef, ParentKind } from "@/server/cms/registry";
+import type { CollectionDef, OnPage, ParentKind } from "@/server/cms/registry";
 
 import ItemDrawer, { type ItemValues } from "./ItemDrawer";
 import styles from "./section.module.css";
@@ -83,7 +83,34 @@ function metaOf(row: Row, def: CollectionDef): string {
     if (parts.length === 2) break;
   }
 
+  /* A date the page prints but no field edits, such as a report's. */
+  const dated = row.published_on;
+  if (typeof dated === "string" && !def.fields.some((f) => f.name === "published_on")) {
+    parts.push(`Added ${dated.slice(0, 10)}`);
+  }
+
   return parts.join(" — ");
+}
+
+/**
+ * Where each active row lands on a page that shows only the first few. Worked
+ * out from the whole list, so searching or filtering cannot change a rank.
+ */
+function placesOf(rows: Row[]): Map<number, number> {
+  const active = rows.filter((row) => row.is_active !== false);
+  return new Map(active.map((row, index) => [Number(row.id), index + 1]));
+}
+
+function statusOf(onPage: OnPage | undefined, hidden: boolean, place: number | undefined) {
+  if (!onPage) return { text: hidden ? "Hidden" : "Showing", live: !hidden };
+  if (hidden || place === undefined) {
+    return { text: onPage.leadFirst ? "Not featured" : "Hidden", live: false };
+  }
+  if (place > onPage.limit) {
+    return { text: `Not on page — after the first ${onPage.limit}`, live: false };
+  }
+  if (!onPage.leadFirst) return { text: `Position ${place}`, live: true };
+  return { text: `Rank ${place} · ${place === 1 ? "large" : "small"} card`, live: true };
 }
 
 export default function CollectionPanel({
@@ -193,6 +220,9 @@ export default function CollectionPanel({
     [path.reorder, toast, refresh],
   );
 
+  const places = useMemo(() => placesOf(rows ?? []), [rows]);
+  const featured = def.onPage?.leadFirst === true;
+
   const reorder = useReorder(
     visible.map((row) => Number(row.id)),
     commitOrder,
@@ -255,7 +285,15 @@ export default function CollectionPanel({
 
     try {
       await api.patch(path.active(row.id), { is_active: next });
-      toast.success(next ? "Showing on the page" : "Hidden from the page");
+      toast.success(
+        featured
+          ? next
+            ? "Featured on the home page"
+            : "Removed from the home page"
+          : next
+            ? "Showing on the page"
+            : "Hidden from the page",
+      );
       refresh();
     } catch (error) {
       toast.error(error instanceof ApiError ? error.message : "That change was not saved.");
@@ -340,6 +378,8 @@ export default function CollectionPanel({
         </button>
       </div>
 
+      {def.onPage ? <p className={styles.headNote}>{def.onPage.note}</p> : null}
+
       {failure ? <ErrorState message={failure} onRetry={refresh} /> : null}
 
       {rows === null ? <Skeleton /> : null}
@@ -370,6 +410,7 @@ export default function CollectionPanel({
             if (!row) return null;
 
             const hidden = row.is_active === false;
+            const status = statusOf(def.onPage, hidden, places.get(id));
 
             return (
               <li key={id} className={styles.row} {...reorder.rowProps(id)}>
@@ -385,15 +426,17 @@ export default function CollectionPanel({
                 </div>
 
                 <div className={styles.rowActions}>
-                  <span className={`${styles.pill} ${hidden ? styles.pillOff : styles.pillLive}`}>
-                    {hidden ? "Hidden" : "Showing"}
+                  <span
+                    className={`${styles.pill} ${status.live ? styles.pillLive : styles.pillOff}`}
+                  >
+                    {status.text}
                   </span>
                   <button
                     type="button"
                     className={styles.rowButton}
                     onClick={() => void toggleActive(row)}
                   >
-                    {hidden ? "Show" : "Hide"}
+                    {featured ? (hidden ? "Feature" : "Unfeature") : hidden ? "Show" : "Hide"}
                   </button>
                   <button
                     type="button"

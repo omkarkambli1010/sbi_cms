@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * Generates db/seeds/004_about.sql, 005_leadership.sql and 006_sector.sql from
+ * Generates db/seeds/004_about.sql and 005_leadership.sql (006_sector.sql
+ * returns in Sprint 2) from
  * the marketing site's own constants.
  *
  *   node scripts/generate-pages-seed.mjs
@@ -45,7 +46,7 @@ async function load(name) {
 
 const about = await load("sbi-about");
 const leadership = await load("sbi-leadership");
-const sector = await load("sbi-sector");
+// const sector = await load("sbi-sector"); — Sprint 2
 
 /* --- SQL literals ---------------------------------------------------------- */
 
@@ -352,123 +353,124 @@ const crumbs = (list) => list.map(([label, href]) => ({ label, ...(href ? { href
   writeFileSync(path.join(ROOT, "db", "seeds", "005_leadership.sql"), sql, "utf8");
 }
 
-/* ========================================================================== */
-/* Sector                                                                     */
-/* ========================================================================== */
+/* Sector Snapshot is Sprint 2, so its generator is commented out. */
+// /* ========================================================================== */
+// /* Sector                                                                     */
+// /* ========================================================================== */
+//
+// {
+//   const media = sector.MARKET_NEWS.map((s) => `/figma/sector/news/${s.image}.png`);
+//
+//   const sections = [
+//     ["breadcrumbs", "Breadcrumbs"],
+//     ["sector-snapshot", "Sector Snapshot — labels"],
+//     ["sectors", "Sectors"],
+//     ["market-news", "Market News"],
+//     ["research", "Analysis you can trust"],
+//     ["faq", "FAQ"],
+//     ["app-promo", "App download promo"],
+//     ["sticky-nudge", "Sticky bottom nudge"],
+//   ];
+//
+//   const XCH = { All: "all", NSE: "nse", BSE: "bse" };
+//   const TAB = { Overview: "overview", Performance: "performance" };
+//
+//   const sql = [
+//     HEADER("006_sector.sql", "the Sector Snapshot page"),
+//     mediaSql(media),
+//     pageSql({ slug: "sector", name: "Sector Snapshot", route: "/sector", sections }),
+//     seo(
+//       "sector",
+//       "Sector Snapshot | SBI Securities",
+//       "Track how every sector is performing across NSE and BSE.",
+//       ["sector snapshot", "NSE sectors", "BSE sectors", "sector PE"],
+//       "https://www.sbisecurities.in/sector",
+//     ),
+//
+//     // lib/breadcrumbs.ts DEFAULT_TRAILS.sector
+//     items("sector", "breadcrumbs", "items", crumbs([["Home", "/"], ["Sector Snapshot"]])),
+//
+//     // components/sector/SectorSnapshot.tsx — every label the component prints
+//     block("sector", "sector-snapshot", {
+//       title: "Sector Snapshot",
+//       table_view_label: "Table view",
+//       card_view_label: "Card view",
+//       heatmap_view_label: "Heatmap view",
+//       pagination_label: "Sector pages",
+//       table_page_size: sector.TABLE_PAGE_SIZE,
+//       card_page_size: sector.CARD_PAGE_SIZE,
+//       col_name: "Sector Name",
+//       col_day_change: "Day Change %",
+//       col_stocks: "No. of Stocks",
+//       col_adv_dec: "Adv/Dec",
+//       col_ratio: "Adv/Dec Ratio",
+//       col_cap_pct: "Market Cap (%)",
+//       col_cap: "Market Cap (Cr.)",
+//       col_pe: "Sector PE",
+//       advance_label: "Advance",
+//       decline_label: "Decline",
+//       ratio_label: "Ratio:",
+//       day_change_label: "Day Change %",
+//       fact_stocks: "No. of\nStocks",
+//       fact_cap_pct: "Mkt Cap\n(%)",
+//       fact_cap: "Mkt Cap\n(Cr)",
+//       fact_pe: "Sector\nPE",
+//     }),
+//     items(
+//       "sector",
+//       "sector-snapshot",
+//       "tabs",
+//       sector.SECTOR_TABS.map((label) => ({ key: TAB[label], label })),
+//     ),
+//     items(
+//       "sector",
+//       "sector-snapshot",
+//       "exchanges",
+//       sector.SECTOR_EXCHANGES.map((label) => ({ key: XCH[label], label })),
+//     ),
+//
+//     items(
+//       "sector",
+//       "sectors",
+//       "sectors",
+//       sector.SECTORS.map((s) => ({
+//         name: s.name,
+//         stocks: s.stocks,
+//         advancing: s.advancing,
+//         declining: s.declining,
+//         adv_dec_ratio: s.advDecRatio,
+//         market_cap_pct: s.marketCapPct,
+//         market_cap: s.marketCap,
+//         pe: s.pe,
+//         day_change: s.dayChange,
+//         exchanges: s.exchanges.map((e) => e.toLowerCase()),
+//       })),
+//     ),
+//
+//     // components/sector/MarketNews.tsx
+//     block("sector", "market-news", {
+//       title: "Market News",
+//       more_label: "Read More",
+//       all_label: "All market news",
+//       all_href: "#market-news",
+//     }),
+//     items(
+//       "sector",
+//       "market-news",
+//       "stories",
+//       sector.MARKET_NEWS.map((s) => ({
+//         title: s.title,
+//         date: s.date,
+//         time: s.time,
+//         href: "#market-news",
+//         image_media: m(`/figma/sector/news/${s.image}.png`),
+//       })),
+//     ),
+//
+//     "COMMIT;",
+//     "",
+//   ].join("\n");
+//   writeFileSync(path.join(ROOT, "db", "seeds", "006_sector.sql"), sql, "utf8");
+// }
 
-{
-  const media = sector.MARKET_NEWS.map((s) => `/figma/sector/news/${s.image}.png`);
-
-  const sections = [
-    ["breadcrumbs", "Breadcrumbs"],
-    ["sector-snapshot", "Sector Snapshot — labels"],
-    ["sectors", "Sectors"],
-    ["market-news", "Market News"],
-    ["research", "Analysis you can trust"],
-    ["faq", "FAQ"],
-    ["app-promo", "App download promo"],
-    ["sticky-nudge", "Sticky bottom nudge"],
-  ];
-
-  const XCH = { All: "all", NSE: "nse", BSE: "bse" };
-  const TAB = { Overview: "overview", Performance: "performance" };
-
-  const sql = [
-    HEADER("006_sector.sql", "the Sector Snapshot page"),
-    mediaSql(media),
-    pageSql({ slug: "sector", name: "Sector Snapshot", route: "/sector", sections }),
-    seo(
-      "sector",
-      "Sector Snapshot | SBI Securities",
-      "Track how every sector is performing across NSE and BSE.",
-      ["sector snapshot", "NSE sectors", "BSE sectors", "sector PE"],
-      "https://www.sbisecurities.in/sector",
-    ),
-
-    // lib/breadcrumbs.ts DEFAULT_TRAILS.sector
-    items("sector", "breadcrumbs", "items", crumbs([["Home", "/"], ["Sector Snapshot"]])),
-
-    // components/sector/SectorSnapshot.tsx — every label the component prints
-    block("sector", "sector-snapshot", {
-      title: "Sector Snapshot",
-      table_view_label: "Table view",
-      card_view_label: "Card view",
-      heatmap_view_label: "Heatmap view",
-      pagination_label: "Sector pages",
-      table_page_size: sector.TABLE_PAGE_SIZE,
-      card_page_size: sector.CARD_PAGE_SIZE,
-      col_name: "Sector Name",
-      col_day_change: "Day Change %",
-      col_stocks: "No. of Stocks",
-      col_adv_dec: "Adv/Dec",
-      col_ratio: "Adv/Dec Ratio",
-      col_cap_pct: "Market Cap (%)",
-      col_cap: "Market Cap (Cr.)",
-      col_pe: "Sector PE",
-      advance_label: "Advance",
-      decline_label: "Decline",
-      ratio_label: "Ratio:",
-      day_change_label: "Day Change %",
-      fact_stocks: "No. of\nStocks",
-      fact_cap_pct: "Mkt Cap\n(%)",
-      fact_cap: "Mkt Cap\n(Cr)",
-      fact_pe: "Sector\nPE",
-    }),
-    items(
-      "sector",
-      "sector-snapshot",
-      "tabs",
-      sector.SECTOR_TABS.map((label) => ({ key: TAB[label], label })),
-    ),
-    items(
-      "sector",
-      "sector-snapshot",
-      "exchanges",
-      sector.SECTOR_EXCHANGES.map((label) => ({ key: XCH[label], label })),
-    ),
-
-    items(
-      "sector",
-      "sectors",
-      "sectors",
-      sector.SECTORS.map((s) => ({
-        name: s.name,
-        stocks: s.stocks,
-        advancing: s.advancing,
-        declining: s.declining,
-        adv_dec_ratio: s.advDecRatio,
-        market_cap_pct: s.marketCapPct,
-        market_cap: s.marketCap,
-        pe: s.pe,
-        day_change: s.dayChange,
-        exchanges: s.exchanges.map((e) => e.toLowerCase()),
-      })),
-    ),
-
-    // components/sector/MarketNews.tsx
-    block("sector", "market-news", {
-      title: "Market News",
-      more_label: "Read More",
-      all_label: "All market news",
-      all_href: "#market-news",
-    }),
-    items(
-      "sector",
-      "market-news",
-      "stories",
-      sector.MARKET_NEWS.map((s) => ({
-        title: s.title,
-        date: s.date,
-        time: s.time,
-        href: "#market-news",
-        image_media: m(`/figma/sector/news/${s.image}.png`),
-      })),
-    ),
-
-    "COMMIT;",
-    "",
-  ].join("\n");
-  writeFileSync(path.join(ROOT, "db", "seeds", "006_sector.sql"), sql, "utf8");
-}
-
-console.log("Wrote db/seeds/004_about.sql, 005_leadership.sql, 006_sector.sql");
+console.log("Wrote db/seeds/004_about.sql, 005_leadership.sql");

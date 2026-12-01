@@ -25,6 +25,8 @@ interface SeoFile {
 }
 
 const MAX_BYTES = 10 * 1024 * 1024;
+/* Mirrors cms.seo_file_upsert (migration 022), which is what enforces it. */
+const MAX_FILES = 3;
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,98}\.xml$/;
 
 function sizeLabel(bytes: number) {
@@ -129,6 +131,9 @@ export default function SeoFilesScreen() {
   }
 
   const replacing = files?.some((f) => f.file_name === name.trim().toLowerCase()) ?? false;
+  const full = (files?.length ?? 0) >= MAX_FILES;
+  /* At the limit a file can still be chosen, because it may be a replacement. */
+  const blocked = full && !replacing;
 
   return (
     <>
@@ -181,6 +186,12 @@ export default function SeoFilesScreen() {
 
       <div className={styles.panel}>
         <h2>Upload an XML file</h2>
+        {files ? (
+          <p className={styles.help}>
+            {files.length} of {MAX_FILES} files used.
+            {full ? " To upload, use an existing name to replace that file, or delete one first." : ""}
+          </p>
+        ) : null}
         <input ref={picker} type="file" accept=".xml,application/xml,text/xml" onChange={choose} hidden />
         <div>
           <button type="button" className={section.secondary} onClick={() => picker.current?.click()}>
@@ -203,9 +214,15 @@ export default function SeoFilesScreen() {
             <p className={styles.help}>
               {sizeLabel(new Blob([content]).size)} read.
               {replacing ? " A file with this name exists and will be replaced." : ""}
+              {blocked ? " This would be a new file, and the limit is reached." : ""}
             </p>
             <div>
-              <button type="button" className={section.primary} disabled={busy} onClick={() => void upload()}>
+              <button
+                type="button"
+                className={section.primary}
+                disabled={busy || blocked}
+                onClick={() => void upload()}
+              >
                 {busy ? "Uploading…" : "Upload"}
               </button>
             </div>

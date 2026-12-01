@@ -1,5 +1,5 @@
 /**
- * What the inner pages (About, Leadership, Sector) contain.
+ * What the inner pages (About, Leadership) contain.
  *
  * The home folds are described in registry.ts, one stored-function family each.
  * These pages are stored generically — cms.content_blocks (one object per
@@ -164,10 +164,13 @@ const ABOUT: PageDef = {
       key: "about-hero",
       label: "Hero banner",
       block: [
-        text("title", "Title", { required: true, max: 120 }),
-        area("subtext", "Sub-text", {
+        text("title", "Hero banner header (H1)", { required: true, max: 120 }),
+        area("subtext", "Hero banner text", {
           max: 400,
           help: "A line break after “with” matches the design; the page wraps it to the column anyway.",
+        }),
+        media("image_media", "Centre image / GIF", {
+          help: "Leave empty to keep the built-in phone with the product tiles.",
         }),
         text("mobile_label", "Mobile field — label", { max: 120 }),
         text("mobile_placeholder", "Mobile field — placeholder", { max: 200 }),
@@ -399,140 +402,143 @@ const LEADERSHIP: PageDef = {
   },
 };
 
-/* --- Sector --------------------------------------------------------------- */
-
-const EXCHANGES = ["nse", "bse"] as const;
-
-const SECTOR: PageDef = {
-  slug: "sector",
-  label: "Sector Snapshot",
-  route: "/sector",
-  sectionOrder: [
-    "breadcrumbs",
-    "sector-snapshot",
-    "sectors",
-    "market-news",
-    "research",
-    "faq",
-    "app-promo",
-    "sticky-nudge",
-  ],
-  sections: {
-    breadcrumbs: breadcrumbs(),
-
-    "sector-snapshot": {
-      key: "sector-snapshot",
-      label: "Sector Snapshot — labels",
-      block: [
-        text("title", "Page title", { required: true, max: 120 }),
-        text("table_view_label", "Table view button", { max: 60 }),
-        text("card_view_label", "Card view button", { max: 60 }),
-        text("heatmap_view_label", "Heatmap view button", { max: 60 }),
-        text("pagination_label", "Pagination accessible name", { max: 80 }),
-        num("table_page_size", "Rows per page (table)", { help: "The design shows 12." }),
-        num("card_page_size", "Cards per page", { help: "The design shows 6." }),
-        text("col_name", "Column — sector name", { max: 60 }),
-        text("col_day_change", "Column — day change", { max: 60 }),
-        text("col_stocks", "Column — number of stocks", { max: 60 }),
-        text("col_adv_dec", "Column — advance / decline", { max: 60 }),
-        text("col_ratio", "Column — advance / decline ratio", { max: 60 }),
-        text("col_cap_pct", "Column — market cap (%)", { max: 60 }),
-        text("col_cap", "Column — market cap (Cr.)", { max: 60 }),
-        text("col_pe", "Column — sector PE", { max: 60 }),
-        text("advance_label", "Card — advance badge", { max: 40 }),
-        text("decline_label", "Card — decline badge", { max: 40 }),
-        text("ratio_label", "Card — ratio prefix", { max: 40 }),
-        text("day_change_label", "Card — day change label", { max: 60 }),
-        text("fact_stocks", "Card — stocks label", { max: 60, help: "Use a line break (Enter) to wrap the label as the design does." }),
-        text("fact_cap_pct", "Card — market cap (%) label", { max: 60 }),
-        text("fact_cap", "Card — market cap (Cr) label", { max: 60 }),
-        text("fact_pe", "Card — sector PE label", { max: 60 }),
-      ],
-      collections: [
-        {
-          key: "tabs",
-          label: "Tabs",
-          noun: "a tab",
-          keyField: "key",
-          fields: [
-            pick("key", "Key", ["overview", "performance"], { required: true }),
-            text("label", "Label", { required: true, max: 60 }),
-          ],
-        },
-        {
-          key: "exchanges",
-          label: "Exchange filters",
-          noun: "a filter",
-          keyField: "key",
-          fields: [
-            pick("key", "Key", ["all", ...EXCHANGES], { required: true }),
-            text("label", "Label", { required: true, max: 40 }),
-          ],
-        },
-      ],
-    },
-
-    sectors: {
-      key: "sectors",
-      label: "Sectors",
-      block: [],
-      collections: [
-        {
-          key: "sectors",
-          label: "Sectors",
-          noun: "a sector",
-          fields: [
-            text("name", "Name", { required: true, max: 120 }),
-            num("stocks", "Number of stocks", { required: true }),
-            num("advancing", "Advancing", { required: true }),
-            num("declining", "Declining", { required: true }),
-            num("adv_dec_ratio", "Advance / decline ratio", { required: true }),
-            num("market_cap_pct", "Market cap (%)", { required: true }),
-            text("market_cap", "Market cap (display)", { required: true, max: 30, help: "Shown as typed, e.g. “80.25 Cr”." }),
-            num("pe", "Sector PE", { required: true }),
-            num("day_change", "Day change (%)", { required: true }),
-            multi("exchanges", "Listed on", EXCHANGES),
-          ],
-        },
-      ],
-    },
-
-    "market-news": {
-      key: "market-news",
-      label: "Market News",
-      block: [
-        text("title", "Section title", { required: true, max: 120 }),
-        text("more_label", "“Read more” label", { max: 40 }),
-        text("all_label", "“All news” accessible name", { max: 80 }),
-        href("all_href", "“All news” link"),
-      ],
-      collections: [
-        {
-          key: "stories",
-          label: "Stories",
-          noun: "a story",
-          fields: [
-            text("title", "Headline", { required: true, max: 200 }),
-            text("date", "Date", { max: 40, help: "Shown as typed, e.g. “26 Jul 2026”." }),
-            text("time", "Time", { max: 40, help: "Shown as typed, e.g. “06:45 PM IST”." }),
-            href("href", "Link"),
-            media("image_media", "Image"),
-          ],
-        },
-      ],
-    },
-  },
-};
+/* Sector Snapshot is Sprint 2, so it is commented out. The steps to bring it
+   back are at the top of db/migrations/023_sector_sprint2.sql. */
+// /* --- Sector --------------------------------------------------------------- */
+//
+// const EXCHANGES = ["nse", "bse"] as const;
+//
+// const SECTOR: PageDef = {
+//   slug: "sector",
+//   label: "Sector Snapshot",
+//   route: "/sector",
+//   sectionOrder: [
+//     "breadcrumbs",
+//     "sector-snapshot",
+//     "sectors",
+//     "market-news",
+//     "research",
+//     "faq",
+//     "app-promo",
+//     "sticky-nudge",
+//   ],
+//   sections: {
+//     breadcrumbs: breadcrumbs(),
+//
+//     "sector-snapshot": {
+//       key: "sector-snapshot",
+//       label: "Sector Snapshot — labels",
+//       block: [
+//         text("title", "Page title", { required: true, max: 120 }),
+//         text("table_view_label", "Table view button", { max: 60 }),
+//         text("card_view_label", "Card view button", { max: 60 }),
+//         text("heatmap_view_label", "Heatmap view button", { max: 60 }),
+//         text("pagination_label", "Pagination accessible name", { max: 80 }),
+//         num("table_page_size", "Rows per page (table)", { help: "The design shows 12." }),
+//         num("card_page_size", "Cards per page", { help: "The design shows 6." }),
+//         text("col_name", "Column — sector name", { max: 60 }),
+//         text("col_day_change", "Column — day change", { max: 60 }),
+//         text("col_stocks", "Column — number of stocks", { max: 60 }),
+//         text("col_adv_dec", "Column — advance / decline", { max: 60 }),
+//         text("col_ratio", "Column — advance / decline ratio", { max: 60 }),
+//         text("col_cap_pct", "Column — market cap (%)", { max: 60 }),
+//         text("col_cap", "Column — market cap (Cr.)", { max: 60 }),
+//         text("col_pe", "Column — sector PE", { max: 60 }),
+//         text("advance_label", "Card — advance badge", { max: 40 }),
+//         text("decline_label", "Card — decline badge", { max: 40 }),
+//         text("ratio_label", "Card — ratio prefix", { max: 40 }),
+//         text("day_change_label", "Card — day change label", { max: 60 }),
+//         text("fact_stocks", "Card — stocks label", { max: 60, help: "Use a line break (Enter) to wrap the label as the design does." }),
+//         text("fact_cap_pct", "Card — market cap (%) label", { max: 60 }),
+//         text("fact_cap", "Card — market cap (Cr) label", { max: 60 }),
+//         text("fact_pe", "Card — sector PE label", { max: 60 }),
+//       ],
+//       collections: [
+//         {
+//           key: "tabs",
+//           label: "Tabs",
+//           noun: "a tab",
+//           keyField: "key",
+//           fields: [
+//             pick("key", "Key", ["overview", "performance"], { required: true }),
+//             text("label", "Label", { required: true, max: 60 }),
+//           ],
+//         },
+//         {
+//           key: "exchanges",
+//           label: "Exchange filters",
+//           noun: "a filter",
+//           keyField: "key",
+//           fields: [
+//             pick("key", "Key", ["all", ...EXCHANGES], { required: true }),
+//             text("label", "Label", { required: true, max: 40 }),
+//           ],
+//         },
+//       ],
+//     },
+//
+//     sectors: {
+//       key: "sectors",
+//       label: "Sectors",
+//       block: [],
+//       collections: [
+//         {
+//           key: "sectors",
+//           label: "Sectors",
+//           noun: "a sector",
+//           fields: [
+//             text("name", "Name", { required: true, max: 120 }),
+//             num("stocks", "Number of stocks", { required: true }),
+//             num("advancing", "Advancing", { required: true }),
+//             num("declining", "Declining", { required: true }),
+//             num("adv_dec_ratio", "Advance / decline ratio", { required: true }),
+//             num("market_cap_pct", "Market cap (%)", { required: true }),
+//             text("market_cap", "Market cap (display)", { required: true, max: 30, help: "Shown as typed, e.g. “80.25 Cr”." }),
+//             num("pe", "Sector PE", { required: true }),
+//             num("day_change", "Day change (%)", { required: true }),
+//             multi("exchanges", "Listed on", EXCHANGES),
+//           ],
+//         },
+//       ],
+//     },
+//
+//     "market-news": {
+//       key: "market-news",
+//       label: "Market News",
+//       block: [
+//         text("title", "Section title", { required: true, max: 120 }),
+//         text("more_label", "“Read more” label", { max: 40 }),
+//         text("all_label", "“All news” accessible name", { max: 80 }),
+//         href("all_href", "“All news” link"),
+//       ],
+//       collections: [
+//         {
+//           key: "stories",
+//           label: "Stories",
+//           noun: "a story",
+//           fields: [
+//             text("title", "Headline", { required: true, max: 200 }),
+//             text("date", "Date", { max: 40, help: "Shown as typed, e.g. “26 Jul 2026”." }),
+//             text("time", "Time", { max: 40, help: "Shown as typed, e.g. “06:45 PM IST”." }),
+//             href("href", "Link"),
+//             media("image_media", "Image"),
+//           ],
+//         },
+//       ],
+//     },
+//   },
+// };
 
 /* --- the registry ---------------------------------------------------------- */
 
 export const CONTENT_PAGES: Readonly<Record<string, PageDef>> = {
   about: ABOUT,
   leadership: LEADERSHIP,
-  sector: SECTOR,
+  // sector: SECTOR, — Sprint 2
 };
 
-export const CONTENT_PAGE_ORDER = ["about", "leadership", "sector"] as const;
+// "sector" returns in Sprint 2.
+export const CONTENT_PAGE_ORDER = ["about", "leadership"] as const;
 
 export function resolvePage(slugValue: string): PageDef | undefined {
   return CONTENT_PAGES[slugValue];

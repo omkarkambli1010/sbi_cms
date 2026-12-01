@@ -7,7 +7,7 @@ interface Params {
   params: Promise<{ section: string }>;
 }
 
-/** One route serves all fifteen folds; the registry says what each contains. */
+/** One route serves every fold; the registry says what each contains. */
 export function generateStaticParams() {
   return SECTION_ORDER.map((section) => ({ section }));
 }
@@ -25,5 +25,14 @@ export default async function SectionPage({ params }: Params) {
   /* Passed whole rather than re-derived in the client: the screen and the API
      then read the same description of the fold, which is the point of the
      registry. */
-  return <SectionScreen def={def} />;
+  return (
+    <SectionScreen
+      def={def}
+      notice={
+        def.key === "app-promo"
+          ? "Shared: what you save here appears on every page that has this section."
+          : undefined
+      }
+    />
+  );
 }
