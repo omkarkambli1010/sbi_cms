@@ -162,7 +162,7 @@ const crumbs = (list) => list.map(([label, href]) => ({ label, ...(href ? { href
     ["about-life", "Life at SSL"],
     ["faq", "FAQ"],
     ["app-promo", "App download promo"],
-    ["sticky-nudge", "Sticky bottom nudge"],
+    // ["sticky-nudge", "Sticky bottom nudge"], — not in the Sprint 1 BRD
   ];
 
   const sql = [
@@ -180,30 +180,11 @@ const crumbs = (list) => list.map(([label, href]) => ({ label, ...(href ? { href
     // components/about/AboutPage.tsx → lib/breadcrumbs.ts DEFAULT_TRAILS.about
     items("about", "breadcrumbs", "items", crumbs([["Home", "/"], ["About us"]])),
 
-    // constants ABOUT_HERO + components/about/AboutHero.tsx (form labels)
+    // constants ABOUT_HERO. The BRD edits the heading, the text and the centre image.
     block("about", "about-hero", {
       title: about.ABOUT_HERO.title,
       subtext: about.ABOUT_HERO.subtext,
-      mobile_label: "Enter Mobile no.",
-      mobile_placeholder: "Enter your mobile number",
-      mobile_help: "You will receive an OTP on the mobile number",
-      name_label: "Enter Full Name",
-      name_placeholder: "Enter your full name",
-      consent_label: "I agree to terms and conditions",
-      submit_label: "Get Started",
     }),
-    items(
-      "about",
-      "about-hero",
-      "products",
-      about.HERO_PRODUCTS.map((p) => ({
-        key: p.icon,
-        label: p.label,
-        ...(p.badge ? { badge: p.badge } : {}),
-        icon_media: m(`/figma/about/hero/${p.icon}.svg`),
-      })),
-    ),
-
     block("about", "about-who", { title: about.WHO_ARE_WE.title, paragraphs: [...about.WHO_ARE_WE.paragraphs] }),
 
     items(
@@ -213,7 +194,7 @@ const crumbs = (list) => list.map(([label, href]) => ({ label, ...(href ? { href
       [
         { key: "mission", ...about.MISSION },
         { key: "vision", ...about.VISION },
-      ].map((s) => ({ key: s.key, label: s.label, statement: s.statement, rest_letters: s.restLetters })),
+      ].map((s) => ({ key: s.key, label: s.label, statement: s.statement })),
     ),
 
     block("about", "about-values", { title: "Our Values" }),
@@ -256,15 +237,11 @@ const crumbs = (list) => list.map(([label, href]) => ({ label, ...(href ? { href
       })),
     ),
 
-    // constants LIFE_AT_SSL + components/about/LifeAtSsl.tsx (labels, 60 s timer)
+    // constants LIFE_AT_SSL: heading, CTA and link; the slides carry the text and photos.
     block("about", "about-life", {
       title: about.LIFE_AT_SSL.title,
-      subtext: about.LIFE_AT_SSL.subtext,
       cta_label: "View Openings",
       cta_href: about.LIFE_AT_SSL.careersHref,
-      read_more_label: "Read More",
-      view_less_label: "View Less",
-      auto_advance_seconds: 60,
     }),
     items(
       "about",
@@ -274,7 +251,6 @@ const crumbs = (list) => list.map(([label, href]) => ({ label, ...(href ? { href
         title: s.title,
         body: s.body,
         photo_media: m(lifeImgs(s.front.photo)),
-        back_photo_media: m(lifeImgs(s.left.photo)),
       })),
     ),
 
@@ -302,7 +278,7 @@ const crumbs = (list) => list.map(([label, href]) => ({ label, ...(href ? { href
     ["leadership-tabs", "Tabs"],
     ["leaders", "Leaders"],
     ["app-promo", "App download promo"],
-    ["sticky-nudge", "Sticky bottom nudge"],
+    // ["sticky-nudge", "Sticky bottom nudge"], — not in the Sprint 1 BRD
   ];
 
   const sql = [
@@ -323,7 +299,6 @@ const crumbs = (list) => list.map(([label, href]) => ({ label, ...(href ? { href
 
     // components/leadership/LeadershipListing.tsx
     block("leadership", "leadership-banner", { heading: "Meet the Leaders Behind SBI Securities." }),
-    block("leadership", "leadership-tabs", { tabs_label: "Leadership group" }),
     items(
       "leadership",
       "leadership-tabs",
@@ -342,7 +317,6 @@ const crumbs = (list) => list.map(([label, href]) => ({ label, ...(href ? { href
         role: l.role,
         groups: l.groups.map((g) => GROUP[g]),
         photo_media: m(`/figma/leadership/${l.photo}.png`),
-        detail_photo_media: m(`/figma/leadership/${leadership.detailPhoto(l)}.png`),
         ...(l.bio ? { bio: [...l.bio] } : {}),
       })),
     ),

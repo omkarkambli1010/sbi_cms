@@ -155,7 +155,7 @@ const ABOUT: PageDef = {
     "about-life",
     "faq",
     "app-promo",
-    "sticky-nudge",
+    // "sticky-nudge", — not in the Sprint 1 BRD
   ],
   sections: {
     breadcrumbs: breadcrumbs(),
@@ -172,31 +172,8 @@ const ABOUT: PageDef = {
         media("image_media", "Centre image / GIF", {
           help: "Leave empty to keep the built-in phone with the product tiles.",
         }),
-        text("mobile_label", "Mobile field — label", { max: 120 }),
-        text("mobile_placeholder", "Mobile field — placeholder", { max: 200 }),
-        text("mobile_help", "Mobile field — help text", { max: 300 }),
-        text("name_label", "Name field — label", { max: 120 }),
-        text("name_placeholder", "Name field — placeholder", { max: 200 }),
-        text("consent_label", "Consent text", { max: 300 }),
-        text("submit_label", "Submit button", { max: 120 }),
       ],
-      collections: [
-        {
-          key: "products",
-          label: "Product tiles in the phone",
-          noun: "a product tile",
-          keyField: "key",
-          fields: [
-            slug("key", "Key", {
-              required: true,
-              help: "Names the built-in icon when no image is chosen (stocks, futures, mutual-funds, option-arena, etf, ideas, home-loan, car-loan, sbi-cards).",
-            }),
-            text("label", "Label", { required: true, max: 60, help: "Use a line break (Enter) to split a long label." }),
-            text("badge", "Badge", { max: 12, help: "“New”, or empty for none." }),
-            media("icon_media", "Icon"),
-          ],
-        },
-      ],
+      collections: [],
     },
 
     "about-who": {
@@ -223,9 +200,6 @@ const ABOUT: PageDef = {
             slug("key", "Key", { required: true, help: "mission or vision." }),
             text("label", "Label", { required: true, max: 60 }),
             area("statement", "Statement", { required: true, max: 400 }),
-            num("rest_letters", "Letters highlighted at rest", {
-              help: "How many letters are already dark before the visitor scrolls (the design starts the Mission at 12).",
-            }),
           ],
         },
       ],
@@ -297,12 +271,8 @@ const ABOUT: PageDef = {
       label: "Life at SSL",
       block: [
         text("title", "Title", { required: true, max: 120 }),
-        text("subtext", "Sub-text", { max: 300 }),
         text("cta_label", "Button label", { max: 80 }),
         href("cta_href", "Button link"),
-        text("read_more_label", "“Read more” label", { max: 40 }),
-        text("view_less_label", "“View less” label", { max: 40 }),
-        num("auto_advance_seconds", "Slides change every (seconds)", { help: "The design uses 60." }),
       ],
       collections: [
         {
@@ -313,7 +283,6 @@ const ABOUT: PageDef = {
             text("title", "Title", { required: true, max: 80 }),
             area("body", "Story", { required: true, max: 2000 }),
             media("photo_media", "Front photo"),
-            media("back_photo_media", "Photo behind (tilted)"),
           ],
         },
       ],
@@ -336,7 +305,7 @@ const LEADERSHIP: PageDef = {
     "leadership-tabs",
     "leaders",
     "app-promo",
-    "sticky-nudge",
+    // "sticky-nudge", — not in the Sprint 1 BRD
   ],
   sections: {
     breadcrumbs: breadcrumbs("Breadcrumbs — listing"),
@@ -358,7 +327,7 @@ const LEADERSHIP: PageDef = {
     "leadership-tabs": {
       key: "leadership-tabs",
       label: "Tabs",
-      block: [text("tabs_label", "Tabs accessible name", { max: 80 })],
+      block: [],
       collections: [
         {
           key: "tabs",
@@ -393,7 +362,6 @@ const LEADERSHIP: PageDef = {
             text("role", "Role", { required: true, max: 200 }),
             multi("groups", "Shown under", LEADER_GROUPS, { help: "Tick every tab this leader appears on." }),
             media("photo_media", "Listing photo", { help: "Square crop on the listing." }),
-            media("detail_photo_media", "Detail photo", { help: "Used on the leader's own page; falls back to the listing photo." }),
             lines("bio", "Biography", { help: "One paragraph per line. Empty = no biography text." }),
           ],
         },

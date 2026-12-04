@@ -42,7 +42,7 @@ SELECT filename, applied_at
 | --- | --- |
 | `relation "cms.schema_migrations" does not exist` | Empty database. Path A, step 3. |
 | Last row is `020_seo_files.sql` | Path B. |
-| Last row is `023_sector_sprint2.sql` | Up to date. Nothing to run. |
+| Last row is `024_hide_pricing_sticky.sql` | Up to date. Nothing to run. |
 | Last row is anything else | See [Other starting points](#other-starting-points). |
 
 ---
@@ -90,8 +90,8 @@ Then right-click **Databases** → **Refresh**.
 | File | `db/pgadmin/3_new_database_full.sql` |
 
 The file is about 9,000 lines. Paste all of it. At the end, **Data Output**
-shows the number of migrations applied and the latest one: `23` and
-`023_sector_sprint2.sql`.
+shows the number of migrations applied and the latest one: `24` and
+`024_hide_pricing_sticky.sql`.
 
 This loads the **starting content** from the code. It does not include anything
 typed into the dashboard on another machine. For that, use Path C instead of
@@ -125,9 +125,9 @@ Right-click `sbi_cms` → **Backup…** → Format **Custom** → choose a file 
 | | |
 | --- | --- |
 | Query Tool on | `sbi_cms` database |
-| File | `db/pgadmin/upgrade_020_to_023.sql` |
+| File | `db/pgadmin/upgrade_020_to_024.sql` |
 
-At the end, **Data Output** shows `023_sector_sprint2.sql` as the latest.
+At the end, **Data Output** shows `024_hide_pricing_sticky.sql` as the latest.
 
 It changes tables and functions only. No content seeds run, so what your editors
 typed is not reset. One intended change: if a news story was marked as the lead,
@@ -138,6 +138,7 @@ it moves to the top of the list, because list order is now the ranking.
 | `021_brd_sprint1` | Four-card rule, "open in new window", automatic report date, news ranking, shared Stop Scrolling, removes Market Pulse and IPOs from the CMS |
 | `022_seo_file_limit` | At most 3 XML files |
 | `023_sector_sprint2` | Hides the Sector page until Sprint 2 |
+| `024_hide_pricing_sticky` | Hides Pricing and Sticky Nudge, which the Sprint 1 BRD does not cover |
 
 ### 3. Update and restart the applications
 
@@ -247,7 +248,7 @@ For a database at another migration, for example 015, build its upgrade script:
 node scripts/build-pgadmin.mjs --from 015
 ```
 
-This writes `db/pgadmin/upgrade_015_to_023.sql`. Paste it like Path B. Only the
+This writes `db/pgadmin/upgrade_015_to_024.sql`. Paste it like Path B. Only the
 020 upgrade has been test-run, so back up before running any other.
 
 ## When migrations change later

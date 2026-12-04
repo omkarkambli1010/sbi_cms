@@ -1,5 +1,5 @@
 -- ##########################################################################
--- NEW DATABASE: all tables, functions and starting content (001-023)
+-- NEW DATABASE: all tables, functions and starting content (001-024)
 --
 -- Paste into a Query Tool opened on the EMPTY sbi_cms database, then press F5.
 --
@@ -7687,6 +7687,33 @@ INSERT INTO cms.schema_migrations (filename) VALUES ('023_sector_sprint2.sql');
 
 
 -- ==========================================================================
+-- MIGRATION 024_hide_pricing_sticky.sql
+-- ==========================================================================
+-- ============================================================================
+-- 024_hide_pricing_sticky.sql — Pricing and Sticky Nudge leave the CMS.
+--
+-- Neither is in the Sprint 1 BRD: the plans will come from the Brokerage Plans
+-- CMS in a later sprint, and the sticky nudge has no CMS requirement. Their
+-- rows and tables stay untouched; section_in_cms() just stops listing them, so
+-- the dashboard, the overview counts and the public payload skip them, the
+-- same way market-pulse and ipos are skipped.
+--
+-- To bring one back: remove its key from the list below and uncomment its
+-- entry in src/server/cms/registry.ts and cms-backend's registry.json.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+CREATE OR REPLACE FUNCTION cms.section_in_cms(p_section_key TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+AS $$ SELECT p_section_key NOT IN ('market-pulse', 'ipos', 'pricing', 'sticky-nudge'); $$;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('024_hide_pricing_sticky.sql');
+
+
+-- ==========================================================================
 -- CONTENT 001_home.sql
 -- ==========================================================================
 -- ============================================================================
@@ -8808,8 +8835,7 @@ SELECT p.id, v.section_key, v.name, v.display_order
          ('about-csr', 'CSR Activities', 7),
          ('about-life', 'Life at SSL', 8),
          ('faq', 'FAQ', 9),
-         ('app-promo', 'App download promo', 10),
-         ('sticky-nudge', 'Sticky bottom nudge', 11)
+         ('app-promo', 'App download promo', 10)
        ) AS v(section_key, name, display_order)
  WHERE p.slug = 'about'
 ON CONFLICT (page_id, section_key) DO UPDATE
@@ -8819,21 +8845,11 @@ SELECT cms.seo_upsert('about', 'About us | SBI Securities', 'Whether you''re sta
 DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'breadcrumbs') AND collection = 'items';
 SELECT cms.content_item_create(cms.section_id_for('about', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Home","href":"/"}$j$::jsonb), 1);
 SELECT cms.content_item_create(cms.section_id_for('about', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"About us"}$j$::jsonb), 2);
-SELECT cms.content_block_update('about', 'about-hero', pg_temp.seed_media($j${"title":"About us","subtext":"Whether you're starting small or building long-term wealth, SBI Securities is with\nyou every step of the way","mobile_label":"Enter Mobile no.","mobile_placeholder":"Enter your mobile number","mobile_help":"You will receive an OTP on the mobile number","name_label":"Enter Full Name","name_placeholder":"Enter your full name","consent_label":"I agree to terms and conditions","submit_label":"Get Started"}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-hero') AND collection = 'products';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-hero'), 'products', 'stocks', pg_temp.seed_media($j${"label":"Stocks","icon_media":"@media:/figma/about/hero/stocks.svg"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-hero'), 'products', 'futures', pg_temp.seed_media($j${"label":"Futures & Options","badge":"New","icon_media":"@media:/figma/about/hero/futures.svg"}$j$::jsonb), 2);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-hero'), 'products', 'mutual-funds', pg_temp.seed_media($j${"label":"Mutual Funds","icon_media":"@media:/figma/about/hero/mutual-funds.svg"}$j$::jsonb), 3);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-hero'), 'products', 'option-arena', pg_temp.seed_media($j${"label":"Option Arena","icon_media":"@media:/figma/about/hero/option-arena.svg"}$j$::jsonb), 4);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-hero'), 'products', 'etf', pg_temp.seed_media($j${"label":"Exchange Traded\nFunds","icon_media":"@media:/figma/about/hero/etf.svg"}$j$::jsonb), 5);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-hero'), 'products', 'ideas', pg_temp.seed_media($j${"label":"Ideas","badge":"NEW","icon_media":"@media:/figma/about/hero/ideas.svg"}$j$::jsonb), 6);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-hero'), 'products', 'home-loan', pg_temp.seed_media($j${"label":"Home Loan","icon_media":"@media:/figma/about/hero/home-loan.svg"}$j$::jsonb), 7);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-hero'), 'products', 'car-loan', pg_temp.seed_media($j${"label":"Car Loan","icon_media":"@media:/figma/about/hero/car-loan.svg"}$j$::jsonb), 8);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-hero'), 'products', 'sbi-cards', pg_temp.seed_media($j${"label":"SBI Cards","icon_media":"@media:/figma/about/hero/sbi-cards.svg"}$j$::jsonb), 9);
+SELECT cms.content_block_update('about', 'about-hero', pg_temp.seed_media($j${"title":"About us","subtext":"Whether you're starting small or building long-term wealth, SBI Securities is with\nyou every step of the way"}$j$::jsonb));
 SELECT cms.content_block_update('about', 'about-who', pg_temp.seed_media($j${"title":"Who are we?","paragraphs":["SBI Securities is the embodiment of trust and reliability in the world of investment solutions. We are proud to be a wholly-owned subsidiary of SBI Capital Markets Ltd and a part of the State Bank Group, India's largest and most trusted banking conglomerate.","With a rich legacy and unparalleled expertise, SBI Securities has earned its reputation as a leading player in the financial industry. Our commitment to excellence and our unwavering focus on our client's needs has made us the go-to choice for investors across categories. Trust us to help you achieve your financial goals and take your investments to new heights."]}$j$::jsonb));
 DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-mission-vision') AND collection = 'statements';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-mission-vision'), 'statements', 'mission', pg_temp.seed_media($j${"label":"Our Mission","statement":"To be an organization that inculcates true financial confidence in every Indian investor.","rest_letters":12}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-mission-vision'), 'statements', 'vision', pg_temp.seed_media($j${"label":"Our Vision","statement":"To be a trusted investment partner of choice to every Indian investor.","rest_letters":0}$j$::jsonb), 2);
+SELECT cms.content_item_create(cms.section_id_for('about', 'about-mission-vision'), 'statements', 'mission', pg_temp.seed_media($j${"label":"Our Mission","statement":"To be an organization that inculcates true financial confidence in every Indian investor."}$j$::jsonb), 1);
+SELECT cms.content_item_create(cms.section_id_for('about', 'about-mission-vision'), 'statements', 'vision', pg_temp.seed_media($j${"label":"Our Vision","statement":"To be a trusted investment partner of choice to every Indian investor."}$j$::jsonb), 2);
 SELECT cms.content_block_update('about', 'about-values', pg_temp.seed_media($j${"title":"Our Values"}$j$::jsonb));
 DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-values') AND collection = 'values';
 SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'service', pg_temp.seed_media($j${"title":"Service","body":"SBI Securities aims to provide customer-centric investment solutions and deliver them with integrity, excellence, and trust. It focuses on creating lasting value for customers while contributing to the growth of India's financial ecosystem.","icon_media":"@media:/figma/about/values/service.svg"}$j$::jsonb), 1);
@@ -8853,10 +8869,10 @@ SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activi
 SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'matruchhaya', pg_temp.seed_media($j${"title":"Matruchhaya","image_media":"@media:/figma/about/csr/matruchhaya.png"}$j$::jsonb), 2);
 SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'army-welfare', pg_temp.seed_media($j${"title":"Army Welfare","image_media":"@media:/figma/about/csr/army-welfare.png"}$j$::jsonb), 3);
 SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'kshamta', pg_temp.seed_media($j${"title":"Kshamta","image_media":"@media:/figma/about/csr/kshamta.png"}$j$::jsonb), 4);
-SELECT cms.content_block_update('about', 'about-life', pg_temp.seed_media($j${"title":"Life at SSL","subtext":"Very moment reflects our culture, passion, and teamwork.","cta_label":"View Openings","cta_href":"/careers","read_more_label":"Read More","view_less_label":"View Less","auto_advance_seconds":60}$j$::jsonb));
+SELECT cms.content_block_update('about', 'about-life', pg_temp.seed_media($j${"title":"Life at SSL","cta_label":"View Openings","cta_href":"/careers"}$j$::jsonb));
 DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-life') AND collection = 'slides';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-life'), 'slides', NULL, pg_temp.seed_media($j${"title":"Weekend Vibes","body":"Before the launch of our employee engagement initiative, it was observed that the employees went through immense work stress, and there was no pause from this hectic routine. Taking this work culture into consideration, the employee engagement team came up with the idea of Weekend Vibes. Despite having Employees with extraordinary talents, they didn’t have a platform to display them. Weekend Vibes was launched for employees to participate in activities like Karaoke, Bollywood Quizzes, Bolly-fit Dance Fitness sessions, and Paint Their Hearts Out at corporate office as pilot project. After witnessing fabulous participation, we intend to extend same across other locations soon.","photo_media":"@media:/figma/about/life/photo-2.png","back_photo_media":"@media:/figma/about/life/photo-1.png"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-life'), 'slides', NULL, pg_temp.seed_media($j${"title":"SSL Kalakaars","body":"2022 saw us upgrade to a ‘DIGITAL’ platform for employees to showcase their talent on WhatsApp. This helped us reach out to our talented employees from Pan India with this SSL Kalakaars group created. Employees have been using this group extensively to showcase and share their talent. Still not a part of the ‘Kalakaars’ group? Send a message to +91 80974 57041 with your Name and Employee Code.","photo_media":"@media:/figma/about/life/photo-1.png","back_photo_media":"@media:/figma/about/life/photo-1.png"}$j$::jsonb), 2);
+SELECT cms.content_item_create(cms.section_id_for('about', 'about-life'), 'slides', NULL, pg_temp.seed_media($j${"title":"Weekend Vibes","body":"Before the launch of our employee engagement initiative, it was observed that the employees went through immense work stress, and there was no pause from this hectic routine. Taking this work culture into consideration, the employee engagement team came up with the idea of Weekend Vibes. Despite having Employees with extraordinary talents, they didn’t have a platform to display them. Weekend Vibes was launched for employees to participate in activities like Karaoke, Bollywood Quizzes, Bolly-fit Dance Fitness sessions, and Paint Their Hearts Out at corporate office as pilot project. After witnessing fabulous participation, we intend to extend same across other locations soon.","photo_media":"@media:/figma/about/life/photo-2.png"}$j$::jsonb), 1);
+SELECT cms.content_item_create(cms.section_id_for('about', 'about-life'), 'slides', NULL, pg_temp.seed_media($j${"title":"SSL Kalakaars","body":"2022 saw us upgrade to a ‘DIGITAL’ platform for employees to showcase their talent on WhatsApp. This helped us reach out to our talented employees from Pan India with this SSL Kalakaars group created. Employees have been using this group extensively to showcase and share their talent. Still not a part of the ‘Kalakaars’ group? Send a message to +91 80974 57041 with your Name and Employee Code.","photo_media":"@media:/figma/about/life/photo-1.png"}$j$::jsonb), 2);
 
 
 -- ==========================================================================
@@ -8911,8 +8927,7 @@ SELECT p.id, v.section_key, v.name, v.display_order
          ('leadership-banner', 'Banner', 3),
          ('leadership-tabs', 'Tabs', 4),
          ('leaders', 'Leaders', 5),
-         ('app-promo', 'App download promo', 6),
-         ('sticky-nudge', 'Sticky bottom nudge', 7)
+         ('app-promo', 'App download promo', 6)
        ) AS v(section_key, name, display_order)
  WHERE p.slug = 'leadership'
 ON CONFLICT (page_id, section_key) DO UPDATE
@@ -8926,20 +8941,19 @@ DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership'
 SELECT cms.content_item_create(cms.section_id_for('leadership', 'detail-breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Home","href":"/"}$j$::jsonb), 1);
 SELECT cms.content_item_create(cms.section_id_for('leadership', 'detail-breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Our Leaders","href":"/leadership"}$j$::jsonb), 2);
 SELECT cms.content_block_update('leadership', 'leadership-banner', pg_temp.seed_media($j${"heading":"Meet the Leaders Behind SBI Securities."}$j$::jsonb));
-SELECT cms.content_block_update('leadership', 'leadership-tabs', pg_temp.seed_media($j${"tabs_label":"Leadership group"}$j$::jsonb));
 DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership', 'leadership-tabs') AND collection = 'tabs';
 SELECT cms.content_item_create(cms.section_id_for('leadership', 'leadership-tabs'), 'tabs', 'board', pg_temp.seed_media($j${"label":"Board of Directors"}$j$::jsonb), 1);
 SELECT cms.content_item_create(cms.section_id_for('leadership', 'leadership-tabs'), 'tabs', 'managing', pg_temp.seed_media($j${"label":"Managing Team"}$j$::jsonb), 2);
 DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership', 'leaders') AND collection = 'leaders';
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'ashwini-kumar-tewari', pg_temp.seed_media($j${"slug":"ashwini-kumar-tewari","name":"Shri Ashwini Kumar Tewari","role":"Senior Vice President of Financial Services","groups":["board"],"photo_media":"@media:/figma/leadership/leader-1.png","detail_photo_media":"@media:/figma/leadership/leader-1-detail.png","bio":["Shri Ashwini Kumar Tewari is a career banker and started his career in SBI in the year 1991 as a Probationary Officer and has spent more than three decades with the bank in India and abroad in various assignments.","Presently since 21.11.2023, he is the Managing Director (Corporate Banking and Subsidiaries) of State Bank of India and a Whole Time Director handling the portfolio of Large Corporate and Commercial Credit business of the Bank alongwith Associates & Subsidiaries of the Bank. This includes major non-bank business like Credit cards, Mutual Fund, Life & General Insurance, Capital Markets, Custodial Services etc. and serving on the boards of all these companies.","Prior to this assignment, he was Managing Director (Risk, Compliance and Stressed Assets) since June 2022. There he was focusing on driving Climate Risk Management in the bank and shaping the Stressed Assets Strategy of the bank. Earlier he was the Managing Director, handling International Banking, Information Technology and Non-Bank Subsidiaries of the Bank from January 2021. He was also involved in a big refresh in the technology space in SBI. Prior to becoming Managing Director at SBI, he served as Managing Director and CEO of SBI Cards and Payment Services Ltd where he oversaw key partnerships inked with GPay, PayTM, BPCL etc. and steered the company through the immediate aftermath of the Covid period.","Earlier, he was the Country Head of the US Operations of State Bank of India from April 2017 to July 2020. Prior to that he was the Regional Head and General Manager, East Asia, for SBI, based in Hong Kong.","Over the years, he held other leadership positions at State Bank of India, including, the Deputy General Manager (Operations & Information Systems) International Banking, Head of SBI’s Cash Management, Regional Manager, Branch Head, among others.","An Electrical Engineer by degree, he is a Certified Associate of Indian Institute of Bankers (CAIIB), Certified Financial Planner (CFP) and has done a Certificate Course in Management from XLRI."]}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'virendra-bansal', pg_temp.seed_media($j${"slug":"virendra-bansal","name":"Shri Virendra Bansal","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-2.png","detail_photo_media":"@media:/figma/leadership/leader-2.png"}$j$::jsonb), 2);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'gitika-kapoor', pg_temp.seed_media($j${"slug":"gitika-kapoor","name":"Dr. Gitika Kapoor","role":"Independent Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-3.png","detail_photo_media":"@media:/figma/leadership/leader-3.png"}$j$::jsonb), 3);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'sharad-sharma', pg_temp.seed_media($j${"slug":"sharad-sharma","name":"Shri Sharad Sharma","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-4.png","detail_photo_media":"@media:/figma/leadership/leader-4.png"}$j$::jsonb), 4);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'dp-singh', pg_temp.seed_media($j${"slug":"dp-singh","name":"Shri D.P Singh","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-5.png","detail_photo_media":"@media:/figma/leadership/leader-5.png"}$j$::jsonb), 5);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'manoj-kumar', pg_temp.seed_media($j${"slug":"manoj-kumar","name":"Shri Manoj Kumar","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-6.png","detail_photo_media":"@media:/figma/leadership/leader-6.png"}$j$::jsonb), 6);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'atul-srivastava', pg_temp.seed_media($j${"slug":"atul-srivastava","name":"Shri Atul Srivastava","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-7-overlay.png","detail_photo_media":"@media:/figma/leadership/leader-7-overlay.png"}$j$::jsonb), 7);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'baldev-prakash', pg_temp.seed_media($j${"slug":"baldev-prakash","name":"Shri Baldev Prakash","role":"Managing Director & CEO","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-8.png","detail_photo_media":"@media:/figma/leadership/leader-8.png"}$j$::jsonb), 8);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'vikas-bhargava', pg_temp.seed_media($j${"slug":"vikas-bhargava","name":"Shri Vikas Bhargava","role":"Chief Financial Officer and Whole-Time Director","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-9-overlay.png","detail_photo_media":"@media:/figma/leadership/leader-9-overlay.png"}$j$::jsonb), 9);
+SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'ashwini-kumar-tewari', pg_temp.seed_media($j${"slug":"ashwini-kumar-tewari","name":"Shri Ashwini Kumar Tewari","role":"Senior Vice President of Financial Services","groups":["board"],"photo_media":"@media:/figma/leadership/leader-1.png","bio":["Shri Ashwini Kumar Tewari is a career banker and started his career in SBI in the year 1991 as a Probationary Officer and has spent more than three decades with the bank in India and abroad in various assignments.","Presently since 21.11.2023, he is the Managing Director (Corporate Banking and Subsidiaries) of State Bank of India and a Whole Time Director handling the portfolio of Large Corporate and Commercial Credit business of the Bank alongwith Associates & Subsidiaries of the Bank. This includes major non-bank business like Credit cards, Mutual Fund, Life & General Insurance, Capital Markets, Custodial Services etc. and serving on the boards of all these companies.","Prior to this assignment, he was Managing Director (Risk, Compliance and Stressed Assets) since June 2022. There he was focusing on driving Climate Risk Management in the bank and shaping the Stressed Assets Strategy of the bank. Earlier he was the Managing Director, handling International Banking, Information Technology and Non-Bank Subsidiaries of the Bank from January 2021. He was also involved in a big refresh in the technology space in SBI. Prior to becoming Managing Director at SBI, he served as Managing Director and CEO of SBI Cards and Payment Services Ltd where he oversaw key partnerships inked with GPay, PayTM, BPCL etc. and steered the company through the immediate aftermath of the Covid period.","Earlier, he was the Country Head of the US Operations of State Bank of India from April 2017 to July 2020. Prior to that he was the Regional Head and General Manager, East Asia, for SBI, based in Hong Kong.","Over the years, he held other leadership positions at State Bank of India, including, the Deputy General Manager (Operations & Information Systems) International Banking, Head of SBI’s Cash Management, Regional Manager, Branch Head, among others.","An Electrical Engineer by degree, he is a Certified Associate of Indian Institute of Bankers (CAIIB), Certified Financial Planner (CFP) and has done a Certificate Course in Management from XLRI."]}$j$::jsonb), 1);
+SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'virendra-bansal', pg_temp.seed_media($j${"slug":"virendra-bansal","name":"Shri Virendra Bansal","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-2.png"}$j$::jsonb), 2);
+SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'gitika-kapoor', pg_temp.seed_media($j${"slug":"gitika-kapoor","name":"Dr. Gitika Kapoor","role":"Independent Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-3.png"}$j$::jsonb), 3);
+SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'sharad-sharma', pg_temp.seed_media($j${"slug":"sharad-sharma","name":"Shri Sharad Sharma","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-4.png"}$j$::jsonb), 4);
+SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'dp-singh', pg_temp.seed_media($j${"slug":"dp-singh","name":"Shri D.P Singh","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-5.png"}$j$::jsonb), 5);
+SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'manoj-kumar', pg_temp.seed_media($j${"slug":"manoj-kumar","name":"Shri Manoj Kumar","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-6.png"}$j$::jsonb), 6);
+SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'atul-srivastava', pg_temp.seed_media($j${"slug":"atul-srivastava","name":"Shri Atul Srivastava","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-7-overlay.png"}$j$::jsonb), 7);
+SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'baldev-prakash', pg_temp.seed_media($j${"slug":"baldev-prakash","name":"Shri Baldev Prakash","role":"Managing Director & CEO","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-8.png"}$j$::jsonb), 8);
+SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'vikas-bhargava', pg_temp.seed_media($j${"slug":"vikas-bhargava","name":"Shri Vikas Bhargava","role":"Chief Financial Officer and Whole-Time Director","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-9-overlay.png"}$j$::jsonb), 9);
 
 
 -- ==========================================================================

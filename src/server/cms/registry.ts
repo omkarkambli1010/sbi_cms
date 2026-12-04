@@ -88,6 +88,12 @@ export interface CollectionDef {
   readonly createArgs: readonly string[];
   /** Argument order for `_update`, after the id. */
   readonly updateArgs: readonly string[];
+  /**
+   * Routine arguments the BRD no longer asks for. They stay in the argument
+   * lists (the routines still take them) but are not fields: the dashboard
+   * does not show them and the API sends NULL.
+   */
+  readonly retired?: readonly string[];
   /** Extra verbs beyond the seven, e.g. news's single lead item. */
   readonly extraActions?: readonly string[];
   /** Set when the page shows only the first `limit` active rows, in list
@@ -240,7 +246,6 @@ const BENTO: SectionDef = {
         { name: "leverage_value", label: "Leverage — value", kind: "text" },
         { name: "leverage_label", label: "Leverage — label", kind: "text" },
         { name: "art_media_id", label: "Artwork", kind: "media" },
-        { name: "art_secondary_media_id", label: "Second artwork", kind: "media" },
       ],
       createArgs: [
         "card_key",
@@ -262,6 +267,7 @@ const BENTO: SectionDef = {
         "art_media_id",
         "art_secondary_media_id",
       ],
+      retired: ["art_secondary_media_id"],
     },
     {
       key: "stats",
@@ -272,9 +278,6 @@ const BENTO: SectionDef = {
         { name: "value", label: "Value", kind: "text", required: true },
         { name: "label", label: "Label", kind: "text" },
         { name: "label_lines", label: "Label lines", kind: "lines" },
-        { name: "description", label: "Description", kind: "textarea" },
-        { name: "icon_media_id", label: "Icon", kind: "media" },
-        { name: "owner_key", label: "Group", kind: "slug", help: "Groups stats on the Statistics screen." },
       ],
       createArgs: [
         "value",
@@ -286,28 +289,17 @@ const BENTO: SectionDef = {
         DISPLAY_ORDER,
       ],
       updateArgs: ["value", "label", "label_lines", "description", "icon_media_id"],
+      retired: ["description", "icon_media_id", "owner_key"],
     },
   ],
 };
 
 /** The tab strip five folds share. Identical everywhere but Platform. */
-function tabsCollection(withTransition = false): CollectionDef {
+function tabsCollection(): CollectionDef {
   const fields: FieldDef[] = [
     { name: "tab_key", label: "Key", kind: "slug", required: true },
     { name: "label", label: "Label", kind: "text", required: true },
   ];
-
-  if (withTransition) {
-    fields.push(
-      {
-        name: "transition_duration_ms",
-        label: "Panel transition (ms)",
-        kind: "number",
-        help: "Read off the Figma Smart Animate reaction for this tab.",
-      },
-      { name: "transition_easing", label: "Panel easing", kind: "text" },
-    );
-  }
 
   /* The argument lists do not vary: cms.tab_create and cms.tab_update take the
      transition columns for every section. Only Platform *shows* them, because
@@ -321,6 +313,7 @@ function tabsCollection(withTransition = false): CollectionDef {
     fields,
     createArgs: ["tab_key", "label", "transition_duration_ms", "transition_easing", DISPLAY_ORDER],
     updateArgs: ["label", "transition_duration_ms", "transition_easing"],
+    retired: ["transition_duration_ms", "transition_easing"],
   };
 }
 
@@ -410,25 +403,9 @@ const OFFERINGS: SectionDef = {
         { name: "slug", label: "Slug", kind: "slug", required: true },
         f.title,
         f.lede,
-        {
-          name: "highlight_lead",
-          label: "Highlight lead-in",
-          kind: "text",
-          help: "The plain run before the emphasised claim.",
-        },
-        { name: "highlight", label: "Highlight", kind: "text" },
-        f.ctaLabel,
-        { name: "cta_label_mobile", label: "Button label (mobile)", kind: "text" },
         f.ctaHref,
         f.ctaNewTab,
-        {
-          name: "mobile_order",
-          label: "Mobile order",
-          kind: "number",
-          help: "Below 767 the cards run in this order instead.",
-        },
         { name: "art_media_id", label: "Artwork", kind: "media" },
-        { name: "art_mobile_media_id", label: "Artwork (mobile)", kind: "media" },
       ],
       createArgs: [
         "slug",
@@ -458,6 +435,7 @@ const OFFERINGS: SectionDef = {
         "art_mobile_media_id",
         "cta_new_tab",
       ],
+      retired: ["highlight_lead", "highlight", "cta_label", "cta_label_mobile", "mobile_order", "art_mobile_media_id"],
     },
   ],
 };
@@ -476,11 +454,11 @@ const PURPOSE: SectionDef = {
         { name: "slug", label: "Slug", kind: "slug", required: true },
         f.title,
         f.lede,
-        f.ctaLabel,
         f.ctaHref,
         f.ctaNewTab,
         { name: "art_media_id", label: "Artwork", kind: "media" },
       ],
+      retired: ["cta_label"],
       createArgs: [
         "slug",
         "title",
@@ -510,7 +488,7 @@ const PLATFORM: SectionDef = {
   label: "Next-gen platform",
   hasBlock: true,
   collections: [
-    tabsCollection(true),
+    tabsCollection(),
     {
       key: "steps",
       label: "Steps",
@@ -556,12 +534,12 @@ const RESEARCH: SectionDef = {
       parent: "tab",
       fields: [
         { ...f.title, label: "Report name" },
-        { name: "kind", label: "Report type", kind: "text" },
         f.href,
         { name: "cover_media_id", label: "Thumbnail", kind: "media" },
       ],
       createArgs: ["title", "kind", "published_on", "href", "cover_media_id", DISPLAY_ORDER],
       updateArgs: ["title", "kind", "published_on", "href", "cover_media_id"],
+      retired: ["kind"],
     },
   ],
 };
@@ -609,13 +587,12 @@ const LEARN: SectionDef = {
       parent: "tab",
       fields: [
         f.title,
-        { name: "duration", label: "Duration", kind: "text" },
-        { name: "published_on", label: "Published", kind: "date" },
         f.href,
         { name: "thumbnail_media_id", label: "Thumbnail", kind: "media" },
       ],
       createArgs: ["title", "duration", "published_on", "href", "thumbnail_media_id", DISPLAY_ORDER],
       updateArgs: ["title", "duration", "published_on", "href", "thumbnail_media_id"],
+      retired: ["duration", "published_on"],
     },
   ],
 };
@@ -642,54 +619,55 @@ const TESTIMONIALS: SectionDef = {
   ],
 };
 
-const PRICING: SectionDef = {
-  key: "pricing",
-  label: "Pricing",
-  hasBlock: true,
-  collections: [
-    {
-      key: "plans",
-      label: "Plans",
-      fnPrefix: "plan",
-      parent: "section",
-      fields: [
-        { name: "name", label: "Plan name", kind: "text", required: true },
-        { name: "price", label: "Price", kind: "text" },
-        { name: "price_note", label: "Price note", kind: "text" },
-        {
-          name: "accent",
-          label: "Accent",
-          kind: "select",
-          options: ["suvidha", "prozero", "women"],
-          required: true,
-        },
-        f.ctaLabel,
-        f.ctaHref,
-        { name: "icon_media_id", label: "Plan icon", kind: "media" },
-      ],
-      createArgs: [
-        "name",
-        "price",
-        "price_note",
-        "accent",
-        "cta_label",
-        "cta_href",
-        "icon_media_id",
-        DISPLAY_ORDER,
-      ],
-      updateArgs: ["name", "price", "price_note", "accent", "cta_label", "cta_href", "icon_media_id"],
-    },
-    {
-      key: "features",
-      label: "Plan features",
-      fnPrefix: "plan_feature",
-      parent: "plan",
-      fields: [{ name: "text", label: "Feature", kind: "text", required: true }],
-      createArgs: ["text", DISPLAY_ORDER],
-      updateArgs: ["text"],
-    },
-  ],
-};
+/* Not managed in the CMS for now: the plans come from the Brokerage Plans CMS (a later sprint). Restore with section_in_cms() and registry.json. */
+// const PRICING: SectionDef = {
+//   key: "pricing",
+//   label: "Pricing",
+//   hasBlock: true,
+//   collections: [
+//     {
+//       key: "plans",
+//       label: "Plans",
+//       fnPrefix: "plan",
+//       parent: "section",
+//       fields: [
+//         { name: "name", label: "Plan name", kind: "text", required: true },
+//         { name: "price", label: "Price", kind: "text" },
+//         { name: "price_note", label: "Price note", kind: "text" },
+//         {
+//           name: "accent",
+//           label: "Accent",
+//           kind: "select",
+//           options: ["suvidha", "prozero", "women"],
+//           required: true,
+//         },
+//         f.ctaLabel,
+//         f.ctaHref,
+//         { name: "icon_media_id", label: "Plan icon", kind: "media" },
+//       ],
+//       createArgs: [
+//         "name",
+//         "price",
+//         "price_note",
+//         "accent",
+//         "cta_label",
+//         "cta_href",
+//         "icon_media_id",
+//         DISPLAY_ORDER,
+//       ],
+//       updateArgs: ["name", "price", "price_note", "accent", "cta_label", "cta_href", "icon_media_id"],
+//     },
+//     {
+//       key: "features",
+//       label: "Plan features",
+//       fnPrefix: "plan_feature",
+//       parent: "plan",
+//       fields: [{ name: "text", label: "Feature", kind: "text", required: true }],
+//       createArgs: ["text", DISPLAY_ORDER],
+//       updateArgs: ["text"],
+//     },
+//   ],
+// };
 
 const FAQ: SectionDef = {
   key: "faq",
@@ -724,18 +702,10 @@ const APP_PROMO: SectionDef = {
       fields: [
         f.title,
         { name: "description", label: "Body", kind: "textarea" },
-        f.ctaLabel,
         f.ctaHref,
         { name: "image_media_id", label: "Artwork", kind: "media" },
-        { name: "image_mobile_media_id", label: "Artwork (mobile)", kind: "media" },
-        {
-          name: "starts_at",
-          label: "Starts",
-          kind: "datetime",
-          help: "Leave blank for no start bound.",
-        },
-        { name: "ends_at", label: "Ends", kind: "datetime", help: "Leave blank for no end bound." },
       ],
+      retired: ["cta_label", "image_mobile_media_id", "starts_at", "ends_at"],
       createArgs: [
         "title",
         "description",
@@ -761,13 +731,14 @@ const APP_PROMO: SectionDef = {
   ],
 };
 
-const STICKY_NUDGE: SectionDef = {
-  key: "sticky-nudge",
-  label: "Sticky Nudge",
-  hasBlock: false,
-  singleton: "sticky-nudge",
-  collections: [],
-};
+/* Not in the Sprint 1 BRD, so not managed in the CMS for now. */
+// const STICKY_NUDGE: SectionDef = {
+//   key: "sticky-nudge",
+//   label: "Sticky Nudge",
+//   hasBlock: false,
+//   singleton: "sticky-nudge",
+//   collections: [],
+// };
 
 /* --- the folds, in page order ---------------------------------------------- */
 
@@ -784,10 +755,10 @@ export const SECTIONS: Record<string, SectionDef> = Object.fromEntries(
     NEWS,
     LEARN,
     TESTIMONIALS,
-    PRICING,
+    // PRICING, — Brokerage Plans CMS, a later sprint
     FAQ,
     APP_PROMO,
-    STICKY_NUDGE,
+    // STICKY_NUDGE, — not in the Sprint 1 BRD
   ].map((s) => [s.key, s]),
 );
 
@@ -803,10 +774,10 @@ export const SECTION_ORDER: readonly string[] = [
   "news",
   "learn",
   "testimonials",
-  "pricing",
+  // "pricing",
   "faq",
   "app-promo",
-  "sticky-nudge",
+  // "sticky-nudge",
 ];
 
 /* --- collections that belong to no fold ----------------------------------- */
@@ -868,45 +839,7 @@ export const FOOTER_COLLECTIONS: readonly CollectionDef[] = [
  * dropping the controls would silently change those layouts.
  */
 export const BLOCK_FIELDS: readonly FieldDef[] = [
-  { name: "eyebrow", label: "Eyebrow", kind: "text" },
-  { name: "title", label: "Title", kind: "text" },
-  {
-    name: "title_lines",
-    label: "Title lines",
-    kind: "lines",
-    help: "Use these instead of Title where the design breaks the heading itself.",
-  },
-  { name: "subtitle", label: "Subtitle", kind: "textarea" },
-  {
-    name: "subtitle_mobile",
-    label: "Subtitle on mobile",
-    kind: "textarea",
-    help: "Leave blank to use the same subtitle at every width.",
-  },
-  { name: "description", label: "Description", kind: "textarea" },
-  {
-    name: "title_break_after",
-    label: "Break title after word",
-    kind: "number",
-    help: "On narrow screens only. Blank means no forced break.",
-  },
-  { name: "subtitle_break_after", label: "Break subtitle after word", kind: "number" },
-  { name: "align", label: "Alignment", kind: "select", options: ["start", "center"] },
-  { name: "tone", label: "Tone", kind: "select", options: ["light", "dark"] },
-  { name: "cta_label", label: "Button label", kind: "text" },
-  { name: "cta_label_mobile", label: "Button label on mobile", kind: "text" },
-  { name: "cta_href", label: "Button link", kind: "href" },
-  { name: "cta_visible", label: "Show the button", kind: "boolean" },
-  { name: "secondary_cta_label", label: "Second button label", kind: "text" },
-  { name: "secondary_cta_href", label: "Second button link", kind: "href" },
-  { name: "secondary_cta_visible", label: "Show the second button", kind: "boolean" },
-  { name: "arrow_href", label: "Corner arrow link", kind: "href" },
-  { name: "arrow_label", label: "Corner arrow description", kind: "text", help: "Read aloud by screen readers." },
-  { name: "image_media_id", label: "Image", kind: "media" },
-  { name: "image_mobile_media_id", label: "Image on mobile", kind: "media" },
-  { name: "background_media_id", label: "Background", kind: "media" },
-  { name: "background_mobile_media_id", label: "Background on mobile", kind: "media" },
-  { name: "background_color", label: "Background colour", kind: "text", help: "A hex value such as #f7fbff, or blank." },
+  { name: "title", label: "Heading (H2)", kind: "text" },
 ];
 
 /** `hero_sections` — the fold with its own table rather than a shared shell. */
@@ -917,22 +850,6 @@ export const HERO_FIELDS: readonly FieldDef[] = [
   { name: "watermark_left", label: "Hero banner blur text, left", kind: "text" },
   { name: "watermark_right", label: "Hero banner blur text, right", kind: "text" },
   { name: "mockup_media_id", label: "Centre image / GIF", kind: "media" },
-  { name: "form_name_label", label: "Name label", kind: "text" },
-  { name: "form_name_placeholder", label: "Name placeholder", kind: "text" },
-  { name: "form_mobile_label", label: "Mobile label", kind: "text" },
-  { name: "form_mobile_placeholder", label: "Mobile placeholder", kind: "text" },
-  { name: "form_mobile_help", label: "Mobile help text", kind: "text" },
-  { name: "form_consent_label", label: "Consent text", kind: "textarea" },
-  { name: "form_submit_label", label: "Submit button", kind: "text" },
-  {
-    name: "form_name_label_mobile",
-    label: "Name label (mobile form)",
-    kind: "text",
-    help: "The mobile hero words several of these differently, so both sets are stored.",
-  },
-  { name: "form_name_placeholder_mobile", label: "Name placeholder (mobile form)", kind: "text" },
-  { name: "form_mobile_label_mobile", label: "Mobile label (mobile form)", kind: "text" },
-  { name: "form_mobile_placeholder_mobile", label: "Mobile placeholder (mobile form)", kind: "text" },
 ];
 
 /** `sticky_nudge` — the bar that follows the reader down the page. */
