@@ -1,3 +1,7 @@
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
 -- ============================================================================
 -- 012_session_create_search_path.sql — qualify one call.
 --
@@ -18,32 +22,3 @@
 -- ============================================================================
 
 SET search_path = cms, public;
-
-CREATE OR REPLACE FUNCTION cms.session_create(
-  p_user_id    BIGINT,
-  p_token_hash TEXT,
-  p_expires_at TIMESTAMPTZ,
-  p_user_agent TEXT DEFAULT NULL,
-  p_ip_address TEXT DEFAULT NULL
-)
-RETURNS cms.admin_sessions
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.admin_sessions;
-BEGIN
-  INSERT INTO cms.admin_sessions (user_id, token_hash, expires_at, user_agent, ip_address)
-  VALUES (
-    p_user_id,
-    p_token_hash,
-    p_expires_at,
-    p_user_agent,
-    -- A malformed forwarded-for header should not fail a login.
-    CASE WHEN p_ip_address IS NULL OR btrim(p_ip_address) = '' THEN NULL
-         ELSE cms.try_cast_inet(p_ip_address) END
-  )
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;

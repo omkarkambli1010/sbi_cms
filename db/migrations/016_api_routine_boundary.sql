@@ -1,3 +1,7 @@
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
 -- ============================================================================
 -- 016_api_routine_boundary.sql — the stored routines become the only door.
 --
@@ -24,44 +28,3 @@
 -- ============================================================================
 
 SET search_path = cms, public;
-
-DO $boundary$
-DECLARE
-  r RECORD;
-BEGIN
-  FOR r IN
-    SELECT p.oid::regprocedure AS sig
-      FROM pg_proc p
-      JOIN pg_namespace n ON n.oid = p.pronamespace
-     WHERE n.nspname = 'cms'
-       AND p.prokind = 'f'
-       -- Routines installed by an extension belong to it, not to us.
-       AND NOT EXISTS (
-         SELECT 1 FROM pg_depend d
-          WHERE d.objid = p.oid AND d.deptype = 'e'
-       )
-  LOOP
-    EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = cms, public', r.sig);
-    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', r.sig);
-  END LOOP;
-END
-$boundary$;
-
--- Routines created from now on are not executable by PUBLIC either.
-ALTER DEFAULT PRIVILEGES IN SCHEMA cms REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
-
--- Grants to the API role, if it exists yet ------------------------------------
-DO $grants$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sbi_cms_api') THEN
-    GRANT USAGE ON SCHEMA cms TO sbi_cms_api;
-    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA cms TO sbi_cms_api;
-    ALTER DEFAULT PRIVILEGES IN SCHEMA cms GRANT EXECUTE ON FUNCTIONS TO sbi_cms_api;
-    -- Belt and braces: the role must not read or write tables directly.
-    REVOKE ALL ON ALL TABLES IN SCHEMA cms FROM sbi_cms_api;
-    REVOKE ALL ON ALL SEQUENCES IN SCHEMA cms FROM sbi_cms_api;
-  ELSE
-    RAISE NOTICE 'Role sbi_cms_api does not exist yet; run db/setup.sql, then db/grant-api-role.sql.';
-  END IF;
-END
-$grants$;

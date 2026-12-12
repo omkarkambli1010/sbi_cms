@@ -12,43 +12,481 @@ SET search_path = cms, public;
 
 BEGIN;
 
--- Media ids are not known until the assets are registered, so content below
--- names an image as "@media:<url>" and this resolves it. Dropped on commit.
-CREATE OR REPLACE FUNCTION pg_temp.seed_media(p JSONB) RETURNS JSONB
-LANGUAGE sql AS $$
-  SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(
-           e.key,
-           CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string'
-                THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8)))
-                ELSE e.value END), '{}'::jsonb))
-    FROM jsonb_each(p) AS e;
-$$;
-
-SELECT cms.media_create('/figma/about/hero/mockup.png', 'mockup.png', 'image/png', '', 'mockup.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/stocks.svg', 'stocks.svg', 'image/svg+xml', '', 'stocks.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/futures.svg', 'futures.svg', 'image/svg+xml', '', 'futures.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/mutual-funds.svg', 'mutual-funds.svg', 'image/svg+xml', '', 'mutual-funds.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/option-arena.svg', 'option-arena.svg', 'image/svg+xml', '', 'option-arena.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/etf.svg', 'etf.svg', 'image/svg+xml', '', 'etf.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/ideas.svg', 'ideas.svg', 'image/svg+xml', '', 'ideas.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/home-loan.svg', 'home-loan.svg', 'image/svg+xml', '', 'home-loan.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/car-loan.svg', 'car-loan.svg', 'image/svg+xml', '', 'car-loan.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/sbi-cards.svg', 'sbi-cards.svg', 'image/svg+xml', '', 'sbi-cards.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/values/service.svg', 'service.svg', 'image/svg+xml', '', 'service.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/values/transparency.svg', 'transparency.svg', 'image/svg+xml', '', 'transparency.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/values/ethics.svg', 'ethics.svg', 'image/svg+xml', '', 'ethics.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/values/politeness.svg', 'politeness.svg', 'image/svg+xml', '', 'politeness.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/values/sustainability.svg', 'sustainability.svg', 'image/svg+xml', '', 'sustainability.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/awards/technology-excellence.png', 'technology-excellence.png', 'image/png', '', 'technology-excellence.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/awards/cdsl.png', 'cdsl.png', 'image/png', '', 'cdsl.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/awards/nsdl.png', 'nsdl.png', 'image/png', '', 'nsdl.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/awards/bse.png', 'bse.png', 'image/png', '', 'bse.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/csr/matruchhaya.png', 'matruchhaya.png', 'image/png', '', 'matruchhaya.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/csr/army-welfare.png', 'army-welfare.png', 'image/png', '', 'army-welfare.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/csr/kshamta.png', 'kshamta.png', 'image/png', '', 'kshamta.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/csr/layer-1.png', 'layer-1.png', 'image/png', '', 'layer-1.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/life/photo-1.png', 'photo-1.png', 'image/png', '', 'photo-1.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/life/photo-2.png', 'photo-2.png', 'image/png', '', 'photo-2.png', NULL, NULL, NULL, 'about');
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/mockup.png'), btrim('mockup.png'), btrim('image/png'), coalesce('', ''),
+    'mockup.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/stocks.svg'), btrim('stocks.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'stocks.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/futures.svg'), btrim('futures.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'futures.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/mutual-funds.svg'), btrim('mutual-funds.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'mutual-funds.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/option-arena.svg'), btrim('option-arena.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'option-arena.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/etf.svg'), btrim('etf.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'etf.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/ideas.svg'), btrim('ideas.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'ideas.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/home-loan.svg'), btrim('home-loan.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'home-loan.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/car-loan.svg'), btrim('car-loan.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'car-loan.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/sbi-cards.svg'), btrim('sbi-cards.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'sbi-cards.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/values/service.svg'), btrim('service.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'service.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/values/transparency.svg'), btrim('transparency.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'transparency.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/values/ethics.svg'), btrim('ethics.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'ethics.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/values/politeness.svg'), btrim('politeness.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'politeness.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/values/sustainability.svg'), btrim('sustainability.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'sustainability.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/awards/technology-excellence.png'), btrim('technology-excellence.png'), btrim('image/png'), coalesce('', ''),
+    'technology-excellence.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/awards/cdsl.png'), btrim('cdsl.png'), btrim('image/png'), coalesce('', ''),
+    'cdsl.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/awards/nsdl.png'), btrim('nsdl.png'), btrim('image/png'), coalesce('', ''),
+    'nsdl.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/awards/bse.png'), btrim('bse.png'), btrim('image/png'), coalesce('', ''),
+    'bse.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/csr/matruchhaya.png'), btrim('matruchhaya.png'), btrim('image/png'), coalesce('', ''),
+    'matruchhaya.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/csr/army-welfare.png'), btrim('army-welfare.png'), btrim('image/png'), coalesce('', ''),
+    'army-welfare.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/csr/kshamta.png'), btrim('kshamta.png'), btrim('image/png'), coalesce('', ''),
+    'kshamta.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/csr/layer-1.png'), btrim('layer-1.png'), btrim('image/png'), coalesce('', ''),
+    'layer-1.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/life/photo-1.png'), btrim('photo-1.png'), btrim('image/png'), coalesce('', ''),
+    'photo-1.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/life/photo-2.png'), btrim('photo-2.png'), btrim('image/png'), coalesce('', ''),
+    'photo-2.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
 
 INSERT INTO cms.pages (slug, name, route)
 VALUES ('about', 'About us', '/about')
@@ -73,36 +511,103 @@ SELECT p.id, v.section_key, v.name, v.display_order
 ON CONFLICT (page_id, section_key) DO UPDATE
    SET name = EXCLUDED.name, display_order = EXCLUDED.display_order;
 
-SELECT cms.seo_upsert('about', 'About us | SBI Securities', 'Whether you''re starting small or building long-term wealth, SBI Securities is with you every step of the way', ARRAY['about SBI Securities', 'SBICAP Securities', 'our mission', 'our values'], 'https://www.sbisecurities.in/about', NULL, NULL, NULL, 'index,follow');
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'breadcrumbs') AND collection = 'items';
-SELECT cms.content_item_create(cms.section_id_for('about', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Home","href":"/"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"About us"}$j$::jsonb), 2);
-SELECT cms.content_block_update('about', 'about-hero', pg_temp.seed_media($j${"title":"About us","subtext":"Whether you're starting small or building long-term wealth, SBI Securities is with\nyou every step of the way"}$j$::jsonb));
-SELECT cms.content_block_update('about', 'about-who', pg_temp.seed_media($j${"title":"Who are we?","paragraphs":["SBI Securities is the embodiment of trust and reliability in the world of investment solutions. We are proud to be a wholly-owned subsidiary of SBI Capital Markets Ltd and a part of the State Bank Group, India's largest and most trusted banking conglomerate.","With a rich legacy and unparalleled expertise, SBI Securities has earned its reputation as a leading player in the financial industry. Our commitment to excellence and our unwavering focus on our client's needs has made us the go-to choice for investors across categories. Trust us to help you achieve your financial goals and take your investments to new heights."]}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-mission-vision') AND collection = 'statements';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-mission-vision'), 'statements', 'mission', pg_temp.seed_media($j${"label":"Our Mission","statement":"To be an organization that inculcates true financial confidence in every Indian investor."}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-mission-vision'), 'statements', 'vision', pg_temp.seed_media($j${"label":"Our Vision","statement":"To be a trusted investment partner of choice to every Indian investor."}$j$::jsonb), 2);
-SELECT cms.content_block_update('about', 'about-values', pg_temp.seed_media($j${"title":"Our Values"}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-values') AND collection = 'values';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'service', pg_temp.seed_media($j${"title":"Service","body":"SBI Securities aims to provide customer-centric investment solutions and deliver them with integrity, excellence, and trust. It focuses on creating lasting value for customers while contributing to the growth of India's financial ecosystem.","icon_media":"@media:/figma/about/values/service.svg"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'transparency', pg_temp.seed_media($j${"title":"Transparency","body":"SBI Securities maintains transparency and accountability at every step, ensuring regulatory norms are strictly followed with due diligence. Such ethical practices strengthen customer trust and confidence.","icon_media":"@media:/figma/about/values/transparency.svg"}$j$::jsonb), 2);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'ethics', pg_temp.seed_media($j${"title":"Ethics","body":"SBI Securities proactively manages conflicts of interest in a fair and transparent manner. It continues to adhere to the highest standards of professional ethical conduct in its dealings with all stakeholders.","icon_media":"@media:/figma/about/values/ethics.svg"}$j$::jsonb), 3);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'politeness', pg_temp.seed_media($j${"title":"Politeness","body":"SBI Securities promotes a culture of respect, empathy, well-being, and inclusiveness within the workplace and across all customer interactions.","icon_media":"@media:/figma/about/values/politeness.svg"}$j$::jsonb), 4);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'sustainability', pg_temp.seed_media($j${"title":"Sustaianability","body":"SBI Securities collaborates with all stakeholders to create a positive impact on social, economic, and ecological fronts. As a responsible corporate citizen, we embrace opportunities to develop eco-friendly products, services, and processes that drive sustainable business and a greener future.","icon_media":"@media:/figma/about/values/sustainability.svg"}$j$::jsonb), 5);
-SELECT cms.content_block_update('about', 'about-awards', pg_temp.seed_media($j${"title":"Awards & Recognitions"}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-awards') AND collection = 'awards';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-awards'), 'awards', NULL, pg_temp.seed_media($j${"title":"Technology Excellence\nAwards (2022)","text":"(Quantic) Digital Customer Experience Transformation Initiative","logo_media":"@media:/figma/about/awards/technology-excellence.png"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-awards'), 'awards', NULL, pg_temp.seed_media($j${"title":"Appreciation from\nCDSL(2021)","text":"Contribution to 3 Crore Active Accounts in CDSL (2021)","logo_media":"@media:/figma/about/awards/cdsl.png"}$j$::jsonb), 2);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-awards'), 'awards', NULL, pg_temp.seed_media($j${"title":"NSDL Star Performer\nAward (2019)","text":"Best performance in accounts growth\nrate (BIG DPs).","logo_media":"@media:/figma/about/awards/nsdl.png"}$j$::jsonb), 3);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-awards'), 'awards', NULL, pg_temp.seed_media($j${"title":"BSE Award (2019)","text":"Top performer in OFS Segment FY 2018 -19","logo_media":"@media:/figma/about/awards/bse.png"}$j$::jsonb), 4);
-SELECT cms.content_block_update('about', 'about-csr', pg_temp.seed_media($j${"title":"CSR Activities"}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-csr') AND collection = 'activities';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'tata-memorial', pg_temp.seed_media($j${"title":"TATA Memorial","text":"We proudly support TATA Memorial Centre in its mission to strengthen healthcare by contributing medical equipment that improves patient care and treatment outcomes.","image_media":"@media:/figma/about/csr/layer-1.png"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'matruchhaya', pg_temp.seed_media($j${"title":"Matruchhaya","image_media":"@media:/figma/about/csr/matruchhaya.png"}$j$::jsonb), 2);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'army-welfare', pg_temp.seed_media($j${"title":"Army Welfare","image_media":"@media:/figma/about/csr/army-welfare.png"}$j$::jsonb), 3);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'kshamta', pg_temp.seed_media($j${"title":"Kshamta","image_media":"@media:/figma/about/csr/kshamta.png"}$j$::jsonb), 4);
-SELECT cms.content_block_update('about', 'about-life', pg_temp.seed_media($j${"title":"Life at SSL","cta_label":"View Openings","cta_href":"/careers"}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-life') AND collection = 'slides';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-life'), 'slides', NULL, pg_temp.seed_media($j${"title":"Weekend Vibes","body":"Before the launch of our employee engagement initiative, it was observed that the employees went through immense work stress, and there was no pause from this hectic routine. Taking this work culture into consideration, the employee engagement team came up with the idea of Weekend Vibes. Despite having Employees with extraordinary talents, they didn’t have a platform to display them. Weekend Vibes was launched for employees to participate in activities like Karaoke, Bollywood Quizzes, Bolly-fit Dance Fitness sessions, and Paint Their Hearts Out at corporate office as pilot project. After witnessing fabulous participation, we intend to extend same across other locations soon.","photo_media":"@media:/figma/about/life/photo-2.png"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-life'), 'slides', NULL, pg_temp.seed_media($j${"title":"SSL Kalakaars","body":"2022 saw us upgrade to a ‘DIGITAL’ platform for employees to showcase their talent on WhatsApp. This helped us reach out to our talented employees from Pan India with this SSL Kalakaars group created. Employees have been using this group extensively to showcase and share their talent. Still not a part of the ‘Kalakaars’ group? Send a message to +91 80974 57041 with your Name and Employee Code.","photo_media":"@media:/figma/about/life/photo-1.png"}$j$::jsonb), 2);
+INSERT INTO cms.seo_metadata (
+    page_id, meta_title, meta_description, meta_keywords, canonical_url,
+    og_title, og_description, og_image_media_id, robots
+  )
+  VALUES (
+    (SELECT id FROM cms.pages WHERE slug = btrim('about')), coalesce('About us | SBI Securities', ''), coalesce(('Whether you''re starting small or building long-term wealth, SBI Securities is with you every step of the way')::TEXT, ''),
+    coalesce((ARRAY['about SBI Securities', 'SBICAP Securities', 'our mission', 'our values'])::TEXT[], '{}'), 'https://www.sbisecurities.in/about', (NULL)::TEXT, (NULL)::TEXT,
+    (NULL)::BIGINT, coalesce(nullif(btrim('index,follow'), ''), 'index,follow')
+  )
+  ON CONFLICT (page_id) DO UPDATE
+     SET meta_title        = EXCLUDED.meta_title,
+         meta_description  = EXCLUDED.meta_description,
+         meta_keywords     = EXCLUDED.meta_keywords,
+         canonical_url     = EXCLUDED.canonical_url,
+         og_title          = EXCLUDED.og_title,
+         og_description    = EXCLUDED.og_description,
+         og_image_media_id = EXCLUDED.og_image_media_id,
+         robots            = EXCLUDED.robots;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('breadcrumbs')) AND collection = 'items';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Home","href":"/"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"About us"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-hero')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"About us","subtext":"Whether you're starting small or building long-term wealth, SBI Securities is with\nyou every step of the way"}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-who')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Who are we?","paragraphs":["SBI Securities is the embodiment of trust and reliability in the world of investment solutions. We are proud to be a wholly-owned subsidiary of SBI Capital Markets Ltd and a part of the State Bank Group, India's largest and most trusted banking conglomerate.","With a rich legacy and unparalleled expertise, SBI Securities has earned its reputation as a leading player in the financial industry. Our commitment to excellence and our unwavering focus on our client's needs has made us the go-to choice for investors across categories. Trust us to help you achieve your financial goals and take your investments to new heights."]}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-mission-vision')) AND collection = 'statements';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-mission-vision')))::BIGINT, btrim('statements'), nullif(btrim(coalesce('mission', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Our Mission","statement":"To be an organization that inculcates true financial confidence in every Indian investor."}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-mission-vision')))::BIGINT AND collection = btrim('statements'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-mission-vision')))::BIGINT, btrim('statements'), nullif(btrim(coalesce('vision', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Our Vision","statement":"To be a trusted investment partner of choice to every Indian investor."}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-mission-vision')))::BIGINT AND collection = btrim('statements'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Our Values"}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')) AND collection = 'values';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT, btrim('values'), nullif(btrim(coalesce('service', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Service","body":"SBI Securities aims to provide customer-centric investment solutions and deliver them with integrity, excellence, and trust. It focuses on creating lasting value for customers while contributing to the growth of India's financial ecosystem.","icon_media":"@media:/figma/about/values/service.svg"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT AND collection = btrim('values'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT, btrim('values'), nullif(btrim(coalesce('transparency', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Transparency","body":"SBI Securities maintains transparency and accountability at every step, ensuring regulatory norms are strictly followed with due diligence. Such ethical practices strengthen customer trust and confidence.","icon_media":"@media:/figma/about/values/transparency.svg"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT AND collection = btrim('values'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT, btrim('values'), nullif(btrim(coalesce('ethics', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Ethics","body":"SBI Securities proactively manages conflicts of interest in a fair and transparent manner. It continues to adhere to the highest standards of professional ethical conduct in its dealings with all stakeholders.","icon_media":"@media:/figma/about/values/ethics.svg"}$j$::jsonb) AS e))::JSONB,
+        coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT AND collection = btrim('values'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT, btrim('values'), nullif(btrim(coalesce('politeness', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Politeness","body":"SBI Securities promotes a culture of respect, empathy, well-being, and inclusiveness within the workplace and across all customer interactions.","icon_media":"@media:/figma/about/values/politeness.svg"}$j$::jsonb) AS e))::JSONB,
+        coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT AND collection = btrim('values'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT, btrim('values'), nullif(btrim(coalesce('sustainability', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Sustaianability","body":"SBI Securities collaborates with all stakeholders to create a positive impact on social, economic, and ecological fronts. As a responsible corporate citizen, we embrace opportunities to develop eco-friendly products, services, and processes that drive sustainable business and a greener future.","icon_media":"@media:/figma/about/values/sustainability.svg"}$j$::jsonb) AS e))::JSONB,
+        coalesce(5, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT AND collection = btrim('values'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Awards & Recognitions"}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')) AND collection = 'awards';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT, btrim('awards'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Technology Excellence\nAwards (2022)","text":"(Quantic) Digital Customer Experience Transformation Initiative","logo_media":"@media:/figma/about/awards/technology-excellence.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT AND collection = btrim('awards'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT, btrim('awards'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Appreciation from\nCDSL(2021)","text":"Contribution to 3 Crore Active Accounts in CDSL (2021)","logo_media":"@media:/figma/about/awards/cdsl.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT AND collection = btrim('awards'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT, btrim('awards'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"NSDL Star Performer\nAward (2019)","text":"Best performance in accounts growth\nrate (BIG DPs).","logo_media":"@media:/figma/about/awards/nsdl.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT AND collection = btrim('awards'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT, btrim('awards'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"BSE Award (2019)","text":"Top performer in OFS Segment FY 2018 -19","logo_media":"@media:/figma/about/awards/bse.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT AND collection = btrim('awards'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"CSR Activities"}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')) AND collection = 'activities';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT, btrim('activities'), nullif(btrim(coalesce('tata-memorial', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"TATA Memorial","text":"We proudly support TATA Memorial Centre in its mission to strengthen healthcare by contributing medical equipment that improves patient care and treatment outcomes.","image_media":"@media:/figma/about/csr/layer-1.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT AND collection = btrim('activities'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT, btrim('activities'), nullif(btrim(coalesce('matruchhaya', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Matruchhaya","image_media":"@media:/figma/about/csr/matruchhaya.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT AND collection = btrim('activities'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT, btrim('activities'), nullif(btrim(coalesce('army-welfare', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Army Welfare","image_media":"@media:/figma/about/csr/army-welfare.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT AND collection = btrim('activities'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT, btrim('activities'), nullif(btrim(coalesce('kshamta', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Kshamta","image_media":"@media:/figma/about/csr/kshamta.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT AND collection = btrim('activities'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Life at SSL","cta_label":"View Openings","cta_href":"/careers"}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')) AND collection = 'slides';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')))::BIGINT, btrim('slides'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Weekend Vibes","body":"Before the launch of our employee engagement initiative, it was observed that the employees went through immense work stress, and there was no pause from this hectic routine. Taking this work culture into consideration, the employee engagement team came up with the idea of Weekend Vibes. Despite having Employees with extraordinary talents, they didn’t have a platform to display them. Weekend Vibes was launched for employees to participate in activities like Karaoke, Bollywood Quizzes, Bolly-fit Dance Fitness sessions, and Paint Their Hearts Out at corporate office as pilot project. After witnessing fabulous participation, we intend to extend same across other locations soon.","photo_media":"@media:/figma/about/life/photo-2.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')))::BIGINT AND collection = btrim('slides'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')))::BIGINT, btrim('slides'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"SSL Kalakaars","body":"2022 saw us upgrade to a ‘DIGITAL’ platform for employees to showcase their talent on WhatsApp. This helped us reach out to our talented employees from Pan India with this SSL Kalakaars group created. Employees have been using this group extensively to showcase and share their talent. Still not a part of the ‘Kalakaars’ group? Send a message to +91 80974 57041 with your Name and Employee Code.","photo_media":"@media:/figma/about/life/photo-1.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')))::BIGINT AND collection = btrim('slides'))));
 COMMIT;

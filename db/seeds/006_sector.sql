@@ -17,19 +17,64 @@
 --
 -- -- Media ids are not known until the assets are registered, so content below
 -- -- names an image as "@media:<url>" and this resolves it. Dropped on commit.
--- CREATE OR REPLACE FUNCTION pg_temp.seed_media(p JSONB) RETURNS JSONB
--- LANGUAGE sql AS $$
---   SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(
---            e.key,
---            CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string'
---                 THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8)))
---                 ELSE e.value END), '{}'::jsonb))
---     FROM jsonb_each(p) AS e;
--- $$;
+-- --
+-- INSERT INTO cms.media_assets (
+--     url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+--   )
+--   VALUES (
+--     btrim('/figma/sector/news/eternal.png'), btrim('eternal.png'), btrim('image/png'), coalesce('', ''),
+--     'eternal.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('sector'), ''), 'general'),
+--     (NULL)::BIGINT
+--   )
 --
--- SELECT cms.media_create('/figma/sector/news/eternal.png', 'eternal.png', 'image/png', '', 'eternal.png', NULL, NULL, NULL, 'sector');
--- SELECT cms.media_create('/figma/sector/news/rupee.png', 'rupee.png', 'image/png', '', 'rupee.png', NULL, NULL, NULL, 'sector');
--- SELECT cms.media_create('/figma/sector/news/ola.png', 'ola.png', 'image/png', '', 'ola.png', NULL, NULL, NULL, 'sector');
+--
+--   ON CONFLICT (url) DO UPDATE
+--      SET file_name = EXCLUDED.file_name,
+--          mime_type = EXCLUDED.mime_type,
+--          alt_text  = EXCLUDED.alt_text,
+--          title     = EXCLUDED.title,
+--          byte_size = EXCLUDED.byte_size,
+--          width     = EXCLUDED.width,
+--          height    = EXCLUDED.height,
+--          folder    = EXCLUDED.folder;
+-- INSERT INTO cms.media_assets (
+--     url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+--   )
+--   VALUES (
+--     btrim('/figma/sector/news/rupee.png'), btrim('rupee.png'), btrim('image/png'), coalesce('', ''),
+--     'rupee.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('sector'), ''), 'general'),
+--     (NULL)::BIGINT
+--   )
+--
+--
+--   ON CONFLICT (url) DO UPDATE
+--      SET file_name = EXCLUDED.file_name,
+--          mime_type = EXCLUDED.mime_type,
+--          alt_text  = EXCLUDED.alt_text,
+--          title     = EXCLUDED.title,
+--          byte_size = EXCLUDED.byte_size,
+--          width     = EXCLUDED.width,
+--          height    = EXCLUDED.height,
+--          folder    = EXCLUDED.folder;
+-- INSERT INTO cms.media_assets (
+--     url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+--   )
+--   VALUES (
+--     btrim('/figma/sector/news/ola.png'), btrim('ola.png'), btrim('image/png'), coalesce('', ''),
+--     'ola.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('sector'), ''), 'general'),
+--     (NULL)::BIGINT
+--   )
+--
+--
+--   ON CONFLICT (url) DO UPDATE
+--      SET file_name = EXCLUDED.file_name,
+--          mime_type = EXCLUDED.mime_type,
+--          alt_text  = EXCLUDED.alt_text,
+--          title     = EXCLUDED.title,
+--          byte_size = EXCLUDED.byte_size,
+--          width     = EXCLUDED.width,
+--          height    = EXCLUDED.height,
+--          folder    = EXCLUDED.folder;
 --
 -- INSERT INTO cms.pages (slug, name, route)
 -- VALUES ('sector', 'Sector Snapshot', '/sector')
@@ -52,37 +97,105 @@
 -- ON CONFLICT (page_id, section_key) DO UPDATE
 --    SET name = EXCLUDED.name, display_order = EXCLUDED.display_order;
 --
--- SELECT cms.seo_upsert('sector', 'Sector Snapshot | SBI Securities', 'Track how every sector is performing across NSE and BSE.', ARRAY['sector snapshot', 'NSE sectors', 'BSE sectors', 'sector PE'], 'https://www.sbisecurities.in/sector', NULL, NULL, NULL, 'index,follow');
--- DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('sector', 'breadcrumbs') AND collection = 'items';
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Home","href":"/"}$j$::jsonb), 1);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Sector Snapshot"}$j$::jsonb), 2);
--- SELECT cms.content_block_update('sector', 'sector-snapshot', pg_temp.seed_media($j${"title":"Sector Snapshot","table_view_label":"Table view","card_view_label":"Card view","heatmap_view_label":"Heatmap view","pagination_label":"Sector pages","table_page_size":12,"card_page_size":6,"col_name":"Sector Name","col_day_change":"Day Change %","col_stocks":"No. of Stocks","col_adv_dec":"Adv/Dec","col_ratio":"Adv/Dec Ratio","col_cap_pct":"Market Cap (%)","col_cap":"Market Cap (Cr.)","col_pe":"Sector PE","advance_label":"Advance","decline_label":"Decline","ratio_label":"Ratio:","day_change_label":"Day Change %","fact_stocks":"No. of\nStocks","fact_cap_pct":"Mkt Cap\n(%)","fact_cap":"Mkt Cap\n(Cr)","fact_pe":"Sector\nPE"}$j$::jsonb));
--- DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('sector', 'sector-snapshot') AND collection = 'tabs';
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sector-snapshot'), 'tabs', 'overview', pg_temp.seed_media($j${"label":"Overview"}$j$::jsonb), 1);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sector-snapshot'), 'tabs', 'performance', pg_temp.seed_media($j${"label":"Performance"}$j$::jsonb), 2);
--- DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('sector', 'sector-snapshot') AND collection = 'exchanges';
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sector-snapshot'), 'exchanges', 'all', pg_temp.seed_media($j${"label":"All"}$j$::jsonb), 1);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sector-snapshot'), 'exchanges', 'nse', pg_temp.seed_media($j${"label":"NSE"}$j$::jsonb), 2);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sector-snapshot'), 'exchanges', 'bse', pg_temp.seed_media($j${"label":"BSE"}$j$::jsonb), 3);
--- DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('sector', 'sectors') AND collection = 'sectors';
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Telecommunications Equipment","stocks":834,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"80.25 Cr","pe":1.8,"day_change":0.62,"exchanges":["nse","bse"]}$j$::jsonb), 1);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Consumer Durables","stocks":142,"advancing":64,"declining":56,"adv_dec_ratio":242.2,"market_cap_pct":10,"market_cap":"10 Cr","pe":242.2,"day_change":-0.34,"exchanges":["nse"]}$j$::jsonb), 2);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Diversified Consumer Services","stocks":245,"advancing":64,"declining":56,"adv_dec_ratio":0.8,"market_cap_pct":10,"market_cap":"8 Cr","pe":65.35,"day_change":1.12,"exchanges":["nse","bse"]}$j$::jsonb), 3);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Healthcare","stocks":222,"advancing":64,"declining":56,"adv_dec_ratio":242.2,"market_cap_pct":10,"market_cap":"100 Cr","pe":22.67,"day_change":0.18,"exchanges":["bse"]}$j$::jsonb), 4);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Financial Services","stocks":176,"advancing":64,"declining":56,"adv_dec_ratio":1.25,"market_cap_pct":10,"market_cap":"45.27 Cr","pe":0.8,"day_change":-1.04,"exchanges":["nse","bse"]}$j$::jsonb), 5);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Information Technology","stocks":145,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"12.76 Cr","pe":80.46,"day_change":2.31,"exchanges":["nse"]}$j$::jsonb), 6);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Realty","stocks":203,"advancing":64,"declining":56,"adv_dec_ratio":0.6,"market_cap_pct":10,"market_cap":"98.78 Cr","pe":80.55,"day_change":-0.72,"exchanges":["nse","bse"]}$j$::jsonb), 7);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Capital Goods","stocks":666,"advancing":64,"declining":56,"adv_dec_ratio":1.25,"market_cap_pct":10,"market_cap":"98.78 Cr","pe":22.67,"day_change":0.45,"exchanges":["bse"]}$j$::jsonb), 8);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Metals & Mining","stocks":100,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"20 Cr","pe":0.8,"day_change":-2.15,"exchanges":["nse"]}$j$::jsonb), 9);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Automobile & Auto Components","stocks":87,"advancing":64,"declining":56,"adv_dec_ratio":1.34,"market_cap_pct":10,"market_cap":"30.05 Cr","pe":65.35,"day_change":0.9,"exchanges":["nse","bse"]}$j$::jsonb), 10);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Oil, Gas & Consumable Fuels","stocks":100,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"20 Cr","pe":0.8,"day_change":-0.08,"exchanges":["nse"]}$j$::jsonb), 11);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Fast Moving Consumer Goods","stocks":29,"advancing":64,"declining":56,"adv_dec_ratio":1.1,"market_cap_pct":24.65,"market_cap":"₹12.18L","pe":48.7,"day_change":0.62,"exchanges":["nse","bse"]}$j$::jsonb), 12);
--- SELECT cms.content_block_update('sector', 'market-news', pg_temp.seed_media($j${"title":"Market News","more_label":"Read More","all_label":"All market news","all_href":"#market-news"}$j$::jsonb));
--- DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('sector', 'market-news') AND collection = 'stories';
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'market-news'), 'stories', NULL, pg_temp.seed_media($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/eternal.png"}$j$::jsonb), 1);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'market-news'), 'stories', NULL, pg_temp.seed_media($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/eternal.png"}$j$::jsonb), 2);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'market-news'), 'stories', NULL, pg_temp.seed_media($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/rupee.png"}$j$::jsonb), 3);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'market-news'), 'stories', NULL, pg_temp.seed_media($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/ola.png"}$j$::jsonb), 4);
+-- INSERT INTO cms.seo_metadata (
+--     page_id, meta_title, meta_description, meta_keywords, canonical_url,
+--     og_title, og_description, og_image_media_id, robots
+--   )
+--   VALUES (
+--     (SELECT id FROM cms.pages WHERE slug = btrim('sector')), coalesce('Sector Snapshot | SBI Securities', ''), coalesce('Track how every sector is performing across NSE and BSE.', ''),
+--     coalesce((ARRAY['sector snapshot', 'NSE sectors', 'BSE sectors', 'sector PE'])::TEXT[], '{}'), 'https://www.sbisecurities.in/sector', (NULL)::TEXT, (NULL)::TEXT,
+--     (NULL)::BIGINT, coalesce(nullif(btrim('index,follow'), ''), 'index,follow')
+--   )
+--   ON CONFLICT (page_id) DO UPDATE
+--      SET meta_title        = EXCLUDED.meta_title,
+--          meta_description  = EXCLUDED.meta_description,
+--          meta_keywords     = EXCLUDED.meta_keywords,
+--          canonical_url     = EXCLUDED.canonical_url,
+--          og_title          = EXCLUDED.og_title,
+--          og_description    = EXCLUDED.og_description,
+--          og_image_media_id = EXCLUDED.og_image_media_id,
+--          robots            = EXCLUDED.robots;
+-- DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('breadcrumbs')) AND collection = 'items';
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Home","href":"/"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Sector Snapshot"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+-- INSERT INTO cms.content_blocks (section_id, data)
+-- VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Sector Snapshot","table_view_label":"Table view","card_view_label":"Card view","heatmap_view_label":"Heatmap view","pagination_label":"Sector pages","table_page_size":12,"card_page_size":6,"col_name":"Sector Name","col_day_change":"Day Change %","col_stocks":"No. of Stocks","col_adv_dec":"Adv/Dec","col_ratio":"Adv/Dec Ratio","col_cap_pct":"Market Cap (%)","col_cap":"Market Cap (Cr.)","col_pe":"Sector PE","advance_label":"Advance","decline_label":"Decline","ratio_label":"Ratio:","day_change_label":"Day Change %","fact_stocks":"No. of\nStocks","fact_cap_pct":"Mkt Cap\n(%)","fact_cap":"Mkt Cap\n(Cr)","fact_pe":"Sector\nPE"}$j$::jsonb) AS e))::JSONB)
+-- ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+-- DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')) AND collection = 'tabs';
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT, btrim('tabs'), nullif(btrim(coalesce('overview', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Overview"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT AND collection = btrim('tabs'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT, btrim('tabs'), nullif(btrim(coalesce('performance', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Performance"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT AND collection = btrim('tabs'))));
+-- DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')) AND collection = 'exchanges';
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT, btrim('exchanges'), nullif(btrim(coalesce('all', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"All"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT AND collection = btrim('exchanges'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT, btrim('exchanges'), nullif(btrim(coalesce('nse', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"NSE"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT AND collection = btrim('exchanges'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT, btrim('exchanges'), nullif(btrim(coalesce('bse', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"BSE"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT AND collection = btrim('exchanges'))));
+-- DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')) AND collection = 'sectors';
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Telecommunications Equipment","stocks":834,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"80.25 Cr","pe":1.8,"day_change":0.62,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Consumer Durables","stocks":142,"advancing":64,"declining":56,"adv_dec_ratio":242.2,"market_cap_pct":10,"market_cap":"10 Cr","pe":242.2,"day_change":-0.34,"exchanges":["nse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Diversified Consumer Services","stocks":245,"advancing":64,"declining":56,"adv_dec_ratio":0.8,"market_cap_pct":10,"market_cap":"8 Cr","pe":65.35,"day_change":1.12,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Healthcare","stocks":222,"advancing":64,"declining":56,"adv_dec_ratio":242.2,"market_cap_pct":10,"market_cap":"100 Cr","pe":22.67,"day_change":0.18,"exchanges":["bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Financial Services","stocks":176,"advancing":64,"declining":56,"adv_dec_ratio":1.25,"market_cap_pct":10,"market_cap":"45.27 Cr","pe":0.8,"day_change":-1.04,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(5, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Information Technology","stocks":145,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"12.76 Cr","pe":80.46,"day_change":2.31,"exchanges":["nse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(6, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Realty","stocks":203,"advancing":64,"declining":56,"adv_dec_ratio":0.6,"market_cap_pct":10,"market_cap":"98.78 Cr","pe":80.55,"day_change":-0.72,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(7, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Capital Goods","stocks":666,"advancing":64,"declining":56,"adv_dec_ratio":1.25,"market_cap_pct":10,"market_cap":"98.78 Cr","pe":22.67,"day_change":0.45,"exchanges":["bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(8, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Metals & Mining","stocks":100,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"20 Cr","pe":0.8,"day_change":-2.15,"exchanges":["nse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(9, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Automobile & Auto Components","stocks":87,"advancing":64,"declining":56,"adv_dec_ratio":1.34,"market_cap_pct":10,"market_cap":"30.05 Cr","pe":65.35,"day_change":0.9,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(10, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Oil, Gas & Consumable Fuels","stocks":100,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"20 Cr","pe":0.8,"day_change":-0.08,"exchanges":["nse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(11, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Fast Moving Consumer Goods","stocks":29,"advancing":64,"declining":56,"adv_dec_ratio":1.1,"market_cap_pct":24.65,"market_cap":"₹12.18L","pe":48.7,"day_change":0.62,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(12, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_blocks (section_id, data)
+-- VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Market News","more_label":"Read More","all_label":"All market news","all_href":"#market-news"}$j$::jsonb) AS e))::JSONB)
+-- ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+-- DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')) AND collection = 'stories';
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT, btrim('stories'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/eternal.png"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT AND collection = btrim('stories'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT, btrim('stories'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/eternal.png"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT AND collection = btrim('stories'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT, btrim('stories'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/rupee.png"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT AND collection = btrim('stories'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT, btrim('stories'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/ola.png"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT AND collection = btrim('stories'))));
 -- COMMIT;
-
-SELECT 1;
+--
+-- SELECT 1;
+--

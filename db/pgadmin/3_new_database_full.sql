@@ -1,5 +1,5 @@
 -- ##########################################################################
--- NEW DATABASE: all tables, functions and starting content (001-024)
+-- NEW DATABASE: all tables, functions and starting content (001-025)
 --
 -- Paste into a Query Tool opened on the EMPTY sbi_cms database, then press F5.
 --
@@ -66,9 +66,6 @@ BEGIN
   RETURN NEW;
 END;
 $$;
-
-COMMENT ON FUNCTION cms.touch_updated_at() IS
-  'Row-level BEFORE UPDATE trigger: stamps updated_at so the application never has to.';
 
 -- ---------------------------------------------------------------------------
 -- admin_users — who may sign in to the dashboard
@@ -388,6 +385,10 @@ INSERT INTO cms.schema_migrations (filename) VALUES ('001_schema.sql');
 -- ==========================================================================
 -- MIGRATION 002_functions.sql
 -- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
 -- ============================================================================
 -- 002_functions.sql — CRUD surface
 --
@@ -402,1309 +403,6 @@ INSERT INTO cms.schema_migrations (filename) VALUES ('001_schema.sql');
 -- ============================================================================
 
 SET search_path = cms, public;
-
--- ===========================================================================
--- admin_users
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.admin_user_create(
-  p_email         TEXT,
-  p_full_name     TEXT,
-  p_password_hash TEXT,
-  p_password_salt TEXT,
-  p_role          TEXT DEFAULT 'editor'
-)
-RETURNS cms.admin_users
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.admin_users;
-BEGIN
-  INSERT INTO cms.admin_users (email, full_name, password_hash, password_salt, role)
-  VALUES (btrim(p_email), btrim(p_full_name), p_password_hash, p_password_salt, p_role)
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-EXCEPTION
-  WHEN unique_violation THEN
-    RAISE EXCEPTION 'An account already exists for %', p_email
-      USING ERRCODE = 'unique_violation';
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.admin_user_get_by_email(p_email TEXT)
-RETURNS cms.admin_users
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.admin_users WHERE lower(email) = lower(btrim(p_email));
-$$;
-
-CREATE OR REPLACE FUNCTION cms.admin_user_get(p_id BIGINT)
-RETURNS cms.admin_users
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.admin_users WHERE id = p_id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.admin_user_list()
-RETURNS SETOF cms.admin_users
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.admin_users ORDER BY created_at;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.admin_user_update(
-  p_id        BIGINT,
-  p_full_name TEXT,
-  p_role      TEXT
-)
-RETURNS cms.admin_users
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.admin_users;
-BEGIN
-  UPDATE cms.admin_users
-     SET full_name = btrim(p_full_name),
-         role      = p_role
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Admin user % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.admin_user_set_password(
-  p_id            BIGINT,
-  p_password_hash TEXT,
-  p_password_salt TEXT
-)
-RETURNS cms.admin_users
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.admin_users;
-BEGIN
-  UPDATE cms.admin_users
-     SET password_hash = p_password_hash,
-         password_salt = p_password_salt
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Admin user % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  -- Changing a password ends every other session for that account.
-  UPDATE cms.admin_sessions
-     SET revoked_at = now()
-   WHERE user_id = p_id AND revoked_at IS NULL;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.admin_user_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.admin_users
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.admin_users;
-BEGIN
-  UPDATE cms.admin_users SET is_active = p_is_active WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Admin user % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  IF NOT p_is_active THEN
-    UPDATE cms.admin_sessions
-       SET revoked_at = now()
-     WHERE user_id = p_id AND revoked_at IS NULL;
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.admin_user_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_admins INTEGER;
-BEGIN
-  -- Refuse to remove the last active administrator: the dashboard would become
-  -- unreachable and there is no recovery path from inside the product.
-  SELECT count(*) INTO v_admins
-    FROM cms.admin_users
-   WHERE role = 'admin' AND is_active AND id <> p_id;
-
-  IF v_admins = 0 THEN
-    RAISE EXCEPTION 'Cannot delete the last active administrator'
-      USING ERRCODE = 'restrict_violation';
-  END IF;
-
-  DELETE FROM cms.admin_users WHERE id = p_id;
-  RETURN FOUND;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.admin_user_touch_login(p_id BIGINT)
-RETURNS VOID
-LANGUAGE sql
-AS $$
-  UPDATE cms.admin_users SET last_login_at = now() WHERE id = p_id;
-$$;
-
--- ===========================================================================
--- admin_sessions
--- ===========================================================================
-
--- Small helper so session_create never raises on a junk address.
-CREATE OR REPLACE FUNCTION cms.try_cast_inet(p_value TEXT)
-RETURNS INET
-LANGUAGE plpgsql
-IMMUTABLE
-AS $$
-BEGIN
-  RETURN p_value::INET;
-EXCEPTION WHEN OTHERS THEN
-  RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.session_create(
-  p_user_id    BIGINT,
-  p_token_hash TEXT,
-  p_expires_at TIMESTAMPTZ,
-  p_user_agent TEXT DEFAULT NULL,
-  p_ip_address TEXT DEFAULT NULL
-)
-RETURNS cms.admin_sessions
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.admin_sessions;
-BEGIN
-  INSERT INTO cms.admin_sessions (user_id, token_hash, expires_at, user_agent, ip_address)
-  VALUES (
-    p_user_id,
-    p_token_hash,
-    p_expires_at,
-    p_user_agent,
-    -- A malformed forwarded-for header should not fail a login.
-    CASE WHEN p_ip_address IS NULL OR btrim(p_ip_address) = '' THEN NULL
-         ELSE try_cast_inet(p_ip_address) END
-  )
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
-/** The joined shape the session middleware needs in one round trip. */
-CREATE OR REPLACE FUNCTION cms.session_resolve(p_token_hash TEXT)
-RETURNS TABLE (
-  session_id   BIGINT,
-  user_id      BIGINT,
-  email        TEXT,
-  full_name    TEXT,
-  role         TEXT,
-  expires_at   TIMESTAMPTZ
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT s.id, u.id, u.email, u.full_name, u.role, s.expires_at
-    FROM cms.admin_sessions s
-    JOIN cms.admin_users u ON u.id = s.user_id
-   WHERE s.token_hash = p_token_hash
-     AND s.revoked_at IS NULL
-     AND s.expires_at > now()
-     AND u.is_active;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.session_revoke(p_token_hash TEXT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  UPDATE cms.admin_sessions
-     SET revoked_at = now()
-   WHERE token_hash = p_token_hash AND revoked_at IS NULL;
-
-  RETURN FOUND;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.session_purge_expired()
-RETURNS INTEGER
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_count INTEGER;
-BEGIN
-  DELETE FROM cms.admin_sessions
-   WHERE expires_at < now() - INTERVAL '7 days'
-      OR (revoked_at IS NOT NULL AND revoked_at < now() - INTERVAL '7 days');
-
-  GET DIAGNOSTICS v_count = ROW_COUNT;
-  RETURN v_count;
-END;
-$$;
-
--- ===========================================================================
--- media_assets
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.media_create(
-  p_url         TEXT,
-  p_file_name   TEXT,
-  p_mime_type   TEXT,
-  p_alt_text    TEXT    DEFAULT '',
-  p_title       TEXT    DEFAULT NULL,
-  p_byte_size   BIGINT  DEFAULT NULL,
-  p_width       INTEGER DEFAULT NULL,
-  p_height      INTEGER DEFAULT NULL,
-  p_folder      TEXT    DEFAULT 'general',
-  p_uploaded_by BIGINT  DEFAULT NULL
-)
-RETURNS cms.media_assets
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.media_assets;
-BEGIN
-  INSERT INTO cms.media_assets (
-    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
-  )
-  VALUES (
-    btrim(p_url), btrim(p_file_name), btrim(p_mime_type), coalesce(p_alt_text, ''),
-    p_title, p_byte_size, p_width, p_height, coalesce(nullif(btrim(p_folder), ''), 'general'),
-    p_uploaded_by
-  )
-  -- Re-registering a path that already exists updates it rather than failing;
-  -- that is what "replace this image" means from the dashboard.
-  ON CONFLICT (url) DO UPDATE
-     SET file_name = EXCLUDED.file_name,
-         mime_type = EXCLUDED.mime_type,
-         alt_text  = EXCLUDED.alt_text,
-         title     = EXCLUDED.title,
-         byte_size = EXCLUDED.byte_size,
-         width     = EXCLUDED.width,
-         height    = EXCLUDED.height,
-         folder    = EXCLUDED.folder
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.media_get(p_id BIGINT)
-RETURNS cms.media_assets
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.media_assets WHERE id = p_id;
-$$;
-
-/** Search + filter + pagination for the media library table. */
-CREATE OR REPLACE FUNCTION cms.media_list(
-  p_search      TEXT    DEFAULT NULL,
-  p_folder      TEXT    DEFAULT NULL,
-  p_only_active BOOLEAN DEFAULT FALSE,
-  p_limit       INTEGER DEFAULT 50,
-  p_offset      INTEGER DEFAULT 0
-)
-RETURNS TABLE (
-  id          BIGINT,
-  url         TEXT,
-  file_name   TEXT,
-  alt_text    TEXT,
-  title       TEXT,
-  mime_type   TEXT,
-  byte_size   BIGINT,
-  width       INTEGER,
-  height      INTEGER,
-  folder      TEXT,
-  is_active   BOOLEAN,
-  created_at  TIMESTAMPTZ,
-  updated_at  TIMESTAMPTZ,
-  total_count BIGINT
-)
-LANGUAGE sql
-STABLE
-AS $$
-  WITH filtered AS (
-    SELECT m.*
-      FROM cms.media_assets m
-     WHERE (p_search IS NULL OR btrim(p_search) = ''
-            OR m.file_name ILIKE '%' || btrim(p_search) || '%'
-            OR m.alt_text  ILIKE '%' || btrim(p_search) || '%'
-            OR m.url       ILIKE '%' || btrim(p_search) || '%')
-       AND (p_folder IS NULL OR btrim(p_folder) = '' OR m.folder = p_folder)
-       AND (NOT p_only_active OR m.is_active)
-  )
-  SELECT f.id, f.url, f.file_name, f.alt_text, f.title, f.mime_type, f.byte_size,
-         f.width, f.height, f.folder, f.is_active, f.created_at, f.updated_at,
-         count(*) OVER () AS total_count
-    FROM filtered f
-   ORDER BY f.created_at DESC
-   LIMIT greatest(p_limit, 1) OFFSET greatest(p_offset, 0);
-$$;
-
-CREATE OR REPLACE FUNCTION cms.media_update(
-  p_id       BIGINT,
-  p_alt_text TEXT,
-  p_title    TEXT,
-  p_folder   TEXT
-)
-RETURNS cms.media_assets
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.media_assets;
-BEGIN
-  UPDATE cms.media_assets
-     SET alt_text = coalesce(p_alt_text, ''),
-         title    = p_title,
-         folder   = coalesce(nullif(btrim(p_folder), ''), 'general')
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Media asset % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.media_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.media_assets
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.media_assets;
-BEGIN
-  UPDATE cms.media_assets SET is_active = p_is_active WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Media asset % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-/**
- * Deletes only when nothing references the asset. Every reference is ON DELETE
- * SET NULL, so an unguarded delete would silently blank a logo or a hero image
- * instead of telling the editor what is still using it.
- */
-CREATE OR REPLACE FUNCTION cms.media_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_uses INTEGER;
-BEGIN
-  SELECT
-    (SELECT count(*) FROM cms.site_settings   WHERE logo_media_id = p_id OR footer_logo_media_id = p_id)
-  + (SELECT count(*) FROM cms.seo_metadata    WHERE og_image_media_id = p_id)
-  + (SELECT count(*) FROM cms.navigation_items WHERE icon_media_id = p_id)
-  + (SELECT count(*) FROM cms.hero_sections   WHERE mockup_media_id = p_id)
-  + (SELECT count(*) FROM cms.hero_kpis       WHERE icon_media_id = p_id)
-  INTO v_uses;
-
-  IF v_uses > 0 THEN
-    RAISE EXCEPTION 'Media asset % is used in % place(s) and cannot be deleted', p_id, v_uses
-      USING ERRCODE = 'restrict_violation';
-  END IF;
-
-  DELETE FROM cms.media_assets WHERE id = p_id;
-  RETURN FOUND;
-END;
-$$;
-
--- ===========================================================================
--- pages / page_sections
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.page_list()
-RETURNS SETOF cms.pages
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.pages ORDER BY id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.page_get_by_slug(p_slug TEXT)
-RETURNS cms.pages
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.pages WHERE slug = btrim(p_slug);
-$$;
-
-CREATE OR REPLACE FUNCTION cms.section_list_by_page(p_page_slug TEXT)
-RETURNS TABLE (
-  id            BIGINT,
-  section_key   TEXT,
-  name          TEXT,
-  display_order INTEGER,
-  is_active     BOOLEAN,
-  updated_at    TIMESTAMPTZ
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT s.id, s.section_key, s.name, s.display_order, s.is_active, s.updated_at
-    FROM cms.page_sections s
-    JOIN cms.pages p ON p.id = s.page_id
-   WHERE p.slug = btrim(p_page_slug)
-   ORDER BY s.display_order, s.id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.section_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.page_sections
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.page_sections;
-BEGIN
-  UPDATE cms.page_sections SET is_active = p_is_active WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Section % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-/**
- * Reorder helper shared in spirit by every ordered list: the caller sends the
- * ids in their new order and the function writes positions 1..n. Doing it in
- * one statement keeps the list consistent even if two editors save at once.
- */
-CREATE OR REPLACE FUNCTION cms.section_reorder(p_page_slug TEXT, p_ids BIGINT[])
-RETURNS SETOF cms.page_sections
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_page_id BIGINT;
-BEGIN
-  SELECT id INTO v_page_id FROM cms.pages WHERE slug = btrim(p_page_slug);
-
-  IF v_page_id IS NULL THEN
-    RAISE EXCEPTION 'Page % not found', p_page_slug USING ERRCODE = 'no_data_found';
-  END IF;
-
-  -- Every id must belong to this page, or the reorder is rejected whole.
-  IF EXISTS (
-    SELECT 1 FROM unnest(p_ids) AS t(id)
-     WHERE NOT EXISTS (
-       SELECT 1 FROM cms.page_sections s WHERE s.id = t.id AND s.page_id = v_page_id
-     )
-  ) THEN
-    RAISE EXCEPTION 'Reorder list contains a section that is not on page %', p_page_slug
-      USING ERRCODE = 'foreign_key_violation';
-  END IF;
-
-  UPDATE cms.page_sections s
-     SET display_order = t.position
-    FROM (SELECT id, ordinality::INTEGER AS position
-            FROM unnest(p_ids) WITH ORDINALITY AS u(id, ordinality)) AS t
-   WHERE s.id = t.id;
-
-  RETURN QUERY
-    SELECT * FROM cms.page_sections
-     WHERE page_id = v_page_id
-     ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- site_settings
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.site_settings_get()
-RETURNS cms.site_settings
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.site_settings WHERE id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.site_settings_update(
-  p_brand_name           TEXT,
-  p_legal_name           TEXT,
-  p_address              TEXT,
-  p_phone                TEXT,
-  p_email                TEXT,
-  p_search_placeholder   TEXT,
-  p_logo_media_id        BIGINT DEFAULT NULL,
-  p_footer_logo_media_id BIGINT DEFAULT NULL
-)
-RETURNS cms.site_settings
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.site_settings;
-BEGIN
-  INSERT INTO cms.site_settings (
-    id, brand_name, legal_name, address, phone, email, search_placeholder,
-    logo_media_id, footer_logo_media_id
-  )
-  VALUES (
-    TRUE, btrim(p_brand_name), btrim(p_legal_name), coalesce(p_address, ''),
-    coalesce(p_phone, ''), coalesce(p_email, ''), coalesce(p_search_placeholder, ''),
-    p_logo_media_id, p_footer_logo_media_id
-  )
-  ON CONFLICT (id) DO UPDATE
-     SET brand_name           = EXCLUDED.brand_name,
-         legal_name           = EXCLUDED.legal_name,
-         address              = EXCLUDED.address,
-         phone                = EXCLUDED.phone,
-         email                = EXCLUDED.email,
-         search_placeholder   = EXCLUDED.search_placeholder,
-         logo_media_id        = EXCLUDED.logo_media_id,
-         footer_logo_media_id = EXCLUDED.footer_logo_media_id
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
--- ===========================================================================
--- seo_metadata
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.seo_get_by_page(p_page_slug TEXT)
-RETURNS TABLE (
-  id                BIGINT,
-  page_slug         TEXT,
-  meta_title        TEXT,
-  meta_description  TEXT,
-  meta_keywords     TEXT[],
-  canonical_url     TEXT,
-  og_title          TEXT,
-  og_description    TEXT,
-  og_image_url      TEXT,
-  og_image_media_id BIGINT,
-  robots            TEXT,
-  updated_at        TIMESTAMPTZ
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT s.id, p.slug, s.meta_title, s.meta_description, s.meta_keywords,
-         s.canonical_url, s.og_title, s.og_description, m.url, s.og_image_media_id,
-         s.robots, s.updated_at
-    FROM cms.seo_metadata s
-    JOIN cms.pages p ON p.id = s.page_id
-    LEFT JOIN cms.media_assets m ON m.id = s.og_image_media_id
-   WHERE p.slug = btrim(p_page_slug);
-$$;
-
-CREATE OR REPLACE FUNCTION cms.seo_upsert(
-  p_page_slug         TEXT,
-  p_meta_title        TEXT,
-  p_meta_description  TEXT,
-  p_meta_keywords     TEXT[],
-  p_canonical_url     TEXT   DEFAULT NULL,
-  p_og_title          TEXT   DEFAULT NULL,
-  p_og_description    TEXT   DEFAULT NULL,
-  p_og_image_media_id BIGINT DEFAULT NULL,
-  p_robots            TEXT   DEFAULT 'index,follow'
-)
-RETURNS cms.seo_metadata
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_page_id BIGINT;
-  v_row     cms.seo_metadata;
-BEGIN
-  SELECT id INTO v_page_id FROM cms.pages WHERE slug = btrim(p_page_slug);
-
-  IF v_page_id IS NULL THEN
-    RAISE EXCEPTION 'Page % not found', p_page_slug USING ERRCODE = 'no_data_found';
-  END IF;
-
-  INSERT INTO cms.seo_metadata (
-    page_id, meta_title, meta_description, meta_keywords, canonical_url,
-    og_title, og_description, og_image_media_id, robots
-  )
-  VALUES (
-    v_page_id, coalesce(p_meta_title, ''), coalesce(p_meta_description, ''),
-    coalesce(p_meta_keywords, '{}'), p_canonical_url, p_og_title, p_og_description,
-    p_og_image_media_id, coalesce(nullif(btrim(p_robots), ''), 'index,follow')
-  )
-  ON CONFLICT (page_id) DO UPDATE
-     SET meta_title        = EXCLUDED.meta_title,
-         meta_description  = EXCLUDED.meta_description,
-         meta_keywords     = EXCLUDED.meta_keywords,
-         canonical_url     = EXCLUDED.canonical_url,
-         og_title          = EXCLUDED.og_title,
-         og_description    = EXCLUDED.og_description,
-         og_image_media_id = EXCLUDED.og_image_media_id,
-         robots            = EXCLUDED.robots
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
--- ===========================================================================
--- navigation
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.nav_menu_list()
-RETURNS SETOF cms.navigation_menus
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.navigation_menus ORDER BY location, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.nav_item_list(p_menu_key TEXT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS TABLE (
-  id               BIGINT,
-  menu_key         TEXT,
-  parent_id        BIGINT,
-  label            TEXT,
-  href             TEXT,
-  icon_media_id    BIGINT,
-  icon_url         TEXT,
-  opens_in_new_tab BOOLEAN,
-  display_order    INTEGER,
-  is_active        BOOLEAN,
-  updated_at       TIMESTAMPTZ
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT i.id, mn.menu_key, i.parent_id, i.label, i.href, i.icon_media_id, md.url,
-         i.opens_in_new_tab, i.display_order, i.is_active, i.updated_at
-    FROM cms.navigation_items i
-    JOIN cms.navigation_menus mn ON mn.id = i.menu_id
-    LEFT JOIN cms.media_assets md ON md.id = i.icon_media_id
-   WHERE mn.menu_key = btrim(p_menu_key)
-     AND (NOT p_only_active OR i.is_active)
-   ORDER BY i.display_order, i.id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.nav_item_get(p_id BIGINT)
-RETURNS cms.navigation_items
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.navigation_items WHERE id = p_id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.nav_item_create(
-  p_menu_key         TEXT,
-  p_label            TEXT,
-  p_href             TEXT    DEFAULT '#',
-  p_parent_id        BIGINT  DEFAULT NULL,
-  p_icon_media_id    BIGINT  DEFAULT NULL,
-  p_opens_in_new_tab BOOLEAN DEFAULT FALSE
-)
-RETURNS cms.navigation_items
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_menu_id BIGINT;
-  v_order   INTEGER;
-  v_row     cms.navigation_items;
-BEGIN
-  SELECT id INTO v_menu_id FROM cms.navigation_menus WHERE menu_key = btrim(p_menu_key);
-
-  IF v_menu_id IS NULL THEN
-    RAISE EXCEPTION 'Menu % not found', p_menu_key USING ERRCODE = 'no_data_found';
-  END IF;
-
-  -- New items land at the end of their own level.
-  SELECT coalesce(max(display_order), 0) + 1 INTO v_order
-    FROM cms.navigation_items
-   WHERE menu_id = v_menu_id
-     AND parent_id IS NOT DISTINCT FROM p_parent_id;
-
-  INSERT INTO cms.navigation_items (
-    menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order
-  )
-  VALUES (
-    v_menu_id, p_parent_id, btrim(p_label),
-    coalesce(nullif(btrim(p_href), ''), '#'), p_icon_media_id, p_opens_in_new_tab, v_order
-  )
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.nav_item_update(
-  p_id               BIGINT,
-  p_label            TEXT,
-  p_href             TEXT,
-  p_icon_media_id    BIGINT  DEFAULT NULL,
-  p_opens_in_new_tab BOOLEAN DEFAULT FALSE
-)
-RETURNS cms.navigation_items
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.navigation_items;
-BEGIN
-  UPDATE cms.navigation_items
-     SET label            = btrim(p_label),
-         href             = coalesce(nullif(btrim(p_href), ''), '#'),
-         icon_media_id    = p_icon_media_id,
-         opens_in_new_tab = p_opens_in_new_tab
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Navigation item % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.nav_item_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.navigation_items
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.navigation_items;
-BEGIN
-  UPDATE cms.navigation_items SET is_active = p_is_active WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Navigation item % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.nav_item_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  -- Children cascade by the foreign key; this is here so the caller gets a
-  -- truthful "did anything happen" answer.
-  DELETE FROM cms.navigation_items WHERE id = p_id;
-  RETURN FOUND;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.nav_item_reorder(p_menu_key TEXT, p_ids BIGINT[])
-RETURNS SETOF cms.navigation_items
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_menu_id BIGINT;
-BEGIN
-  SELECT id INTO v_menu_id FROM cms.navigation_menus WHERE menu_key = btrim(p_menu_key);
-
-  IF v_menu_id IS NULL THEN
-    RAISE EXCEPTION 'Menu % not found', p_menu_key USING ERRCODE = 'no_data_found';
-  END IF;
-
-  IF EXISTS (
-    SELECT 1 FROM unnest(p_ids) AS t(id)
-     WHERE NOT EXISTS (
-       SELECT 1 FROM cms.navigation_items i WHERE i.id = t.id AND i.menu_id = v_menu_id
-     )
-  ) THEN
-    RAISE EXCEPTION 'Reorder list contains an item that is not in menu %', p_menu_key
-      USING ERRCODE = 'foreign_key_violation';
-  END IF;
-
-  UPDATE cms.navigation_items i
-     SET display_order = t.position
-    FROM (SELECT id, ordinality::INTEGER AS position
-            FROM unnest(p_ids) WITH ORDINALITY AS u(id, ordinality)) AS t
-   WHERE i.id = t.id;
-
-  RETURN QUERY
-    SELECT * FROM cms.navigation_items
-     WHERE menu_id = v_menu_id
-     ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- hero
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.hero_get(p_page_slug TEXT)
-RETURNS TABLE (
-  id                             BIGINT,
-  section_id                     BIGINT,
-  title_lead                     TEXT,
-  subtext_line_1                 TEXT,
-  subtext_line_2                 TEXT,
-  watermark_left                 TEXT,
-  watermark_right                TEXT,
-  mockup_media_id                BIGINT,
-  mockup_url                     TEXT,
-  mockup_alt                     TEXT,
-  form_name_label                TEXT,
-  form_name_placeholder          TEXT,
-  form_mobile_label              TEXT,
-  form_mobile_placeholder        TEXT,
-  form_mobile_help               TEXT,
-  form_consent_label             TEXT,
-  form_submit_label              TEXT,
-  form_name_label_mobile         TEXT,
-  form_name_placeholder_mobile   TEXT,
-  form_mobile_label_mobile       TEXT,
-  form_mobile_placeholder_mobile TEXT,
-  updated_at                     TIMESTAMPTZ
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT h.id, h.section_id, h.title_lead, h.subtext_line_1, h.subtext_line_2,
-         h.watermark_left, h.watermark_right, h.mockup_media_id, m.url, m.alt_text,
-         h.form_name_label, h.form_name_placeholder, h.form_mobile_label,
-         h.form_mobile_placeholder, h.form_mobile_help, h.form_consent_label,
-         h.form_submit_label, h.form_name_label_mobile, h.form_name_placeholder_mobile,
-         h.form_mobile_label_mobile, h.form_mobile_placeholder_mobile, h.updated_at
-    FROM cms.hero_sections h
-    JOIN cms.page_sections s ON s.id = h.section_id
-    JOIN cms.pages p ON p.id = s.page_id
-    LEFT JOIN cms.media_assets m ON m.id = h.mockup_media_id
-   WHERE p.slug = btrim(p_page_slug);
-$$;
-
-CREATE OR REPLACE FUNCTION cms.hero_update(
-  p_id                             BIGINT,
-  p_title_lead                     TEXT,
-  p_subtext_line_1                 TEXT,
-  p_subtext_line_2                 TEXT,
-  p_watermark_left                 TEXT,
-  p_watermark_right                TEXT,
-  p_mockup_media_id                BIGINT,
-  p_form_name_label                TEXT,
-  p_form_name_placeholder          TEXT,
-  p_form_mobile_label              TEXT,
-  p_form_mobile_placeholder        TEXT,
-  p_form_mobile_help               TEXT,
-  p_form_consent_label             TEXT,
-  p_form_submit_label              TEXT,
-  p_form_name_label_mobile         TEXT,
-  p_form_name_placeholder_mobile   TEXT,
-  p_form_mobile_label_mobile       TEXT,
-  p_form_mobile_placeholder_mobile TEXT
-)
-RETURNS cms.hero_sections
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.hero_sections;
-BEGIN
-  UPDATE cms.hero_sections
-     SET title_lead                     = coalesce(p_title_lead, ''),
-         subtext_line_1                 = coalesce(p_subtext_line_1, ''),
-         subtext_line_2                 = coalesce(p_subtext_line_2, ''),
-         watermark_left                 = coalesce(p_watermark_left, ''),
-         watermark_right                = coalesce(p_watermark_right, ''),
-         mockup_media_id                = p_mockup_media_id,
-         form_name_label                = coalesce(p_form_name_label, ''),
-         form_name_placeholder          = coalesce(p_form_name_placeholder, ''),
-         form_mobile_label              = coalesce(p_form_mobile_label, ''),
-         form_mobile_placeholder        = coalesce(p_form_mobile_placeholder, ''),
-         form_mobile_help               = coalesce(p_form_mobile_help, ''),
-         form_consent_label             = coalesce(p_form_consent_label, ''),
-         form_submit_label              = coalesce(p_form_submit_label, ''),
-         form_name_label_mobile         = coalesce(p_form_name_label_mobile, ''),
-         form_name_placeholder_mobile   = coalesce(p_form_name_placeholder_mobile, ''),
-         form_mobile_label_mobile       = coalesce(p_form_mobile_label_mobile, ''),
-         form_mobile_placeholder_mobile = coalesce(p_form_mobile_placeholder_mobile, '')
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Hero % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
--- hero rotating lines --------------------------------------------------------
-
-CREATE OR REPLACE FUNCTION cms.hero_line_list(p_hero_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.hero_rotating_lines
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.hero_rotating_lines
-   WHERE hero_id = p_hero_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.hero_line_create(
-  p_hero_id BIGINT,
-  p_line_1  TEXT,
-  p_line_2  TEXT DEFAULT ''
-)
-RETURNS cms.hero_rotating_lines
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_order INTEGER;
-  v_row   cms.hero_rotating_lines;
-BEGIN
-  SELECT coalesce(max(display_order), 0) + 1 INTO v_order
-    FROM cms.hero_rotating_lines WHERE hero_id = p_hero_id;
-
-  INSERT INTO cms.hero_rotating_lines (hero_id, line_1, line_2, display_order)
-  VALUES (p_hero_id, btrim(p_line_1), coalesce(p_line_2, ''), v_order)
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.hero_line_update(p_id BIGINT, p_line_1 TEXT, p_line_2 TEXT)
-RETURNS cms.hero_rotating_lines
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.hero_rotating_lines;
-BEGIN
-  UPDATE cms.hero_rotating_lines
-     SET line_1 = btrim(p_line_1), line_2 = coalesce(p_line_2, '')
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Hero line % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.hero_line_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.hero_rotating_lines
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.hero_rotating_lines;
-BEGIN
-  UPDATE cms.hero_rotating_lines SET is_active = p_is_active WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Hero line % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.hero_line_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  DELETE FROM cms.hero_rotating_lines WHERE id = p_id;
-  RETURN FOUND;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.hero_line_reorder(p_hero_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.hero_rotating_lines
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  IF EXISTS (
-    SELECT 1 FROM unnest(p_ids) AS t(id)
-     WHERE NOT EXISTS (
-       SELECT 1 FROM cms.hero_rotating_lines l WHERE l.id = t.id AND l.hero_id = p_hero_id
-     )
-  ) THEN
-    RAISE EXCEPTION 'Reorder list contains a line that is not on hero %', p_hero_id
-      USING ERRCODE = 'foreign_key_violation';
-  END IF;
-
-  UPDATE cms.hero_rotating_lines l
-     SET display_order = t.position
-    FROM (SELECT id, ordinality::INTEGER AS position
-            FROM unnest(p_ids) WITH ORDINALITY AS u(id, ordinality)) AS t
-   WHERE l.id = t.id;
-
-  RETURN QUERY
-    SELECT * FROM cms.hero_rotating_lines WHERE hero_id = p_hero_id ORDER BY display_order, id;
-END;
-$$;
-
--- hero KPIs ------------------------------------------------------------------
-
-CREATE OR REPLACE FUNCTION cms.hero_kpi_list(p_hero_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS TABLE (
-  id            BIGINT,
-  kpi_key       TEXT,
-  kind          TEXT,
-  value         TEXT,
-  label         TEXT,
-  icon_media_id BIGINT,
-  icon_url      TEXT,
-  display_order INTEGER,
-  is_active     BOOLEAN
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT k.id, k.kpi_key, k.kind, k.value, k.label, k.icon_media_id, m.url,
-         k.display_order, k.is_active
-    FROM cms.hero_kpis k
-    LEFT JOIN cms.media_assets m ON m.id = k.icon_media_id
-   WHERE k.hero_id = p_hero_id AND (NOT p_only_active OR k.is_active)
-   ORDER BY k.display_order, k.id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.hero_kpi_update(
-  p_id            BIGINT,
-  p_value         TEXT,
-  p_label         TEXT,
-  p_icon_media_id BIGINT DEFAULT NULL
-)
-RETURNS cms.hero_kpis
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.hero_kpis;
-BEGIN
-  UPDATE cms.hero_kpis
-     SET value         = nullif(btrim(coalesce(p_value, '')), ''),
-         label         = btrim(p_label),
-         icon_media_id = p_icon_media_id
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Hero KPI % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.hero_kpi_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.hero_kpis
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.hero_kpis;
-BEGIN
-  UPDATE cms.hero_kpis SET is_active = p_is_active WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Hero KPI % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.hero_kpi_reorder(p_hero_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.hero_kpis
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  IF EXISTS (
-    SELECT 1 FROM unnest(p_ids) AS t(id)
-     WHERE NOT EXISTS (
-       SELECT 1 FROM cms.hero_kpis k WHERE k.id = t.id AND k.hero_id = p_hero_id
-     )
-  ) THEN
-    RAISE EXCEPTION 'Reorder list contains a KPI that is not on hero %', p_hero_id
-      USING ERRCODE = 'foreign_key_violation';
-  END IF;
-
-  UPDATE cms.hero_kpis k
-     SET display_order = t.position
-    FROM (SELECT id, ordinality::INTEGER AS position
-            FROM unnest(p_ids) WITH ORDINALITY AS u(id, ordinality)) AS t
-   WHERE k.id = t.id;
-
-  RETURN QUERY
-    SELECT * FROM cms.hero_kpis WHERE hero_id = p_hero_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- public read — the whole page in one call
---
--- The public website is read-heavy and latency-sensitive, so it does not make
--- one request per fold. This returns the published shape as a single JSONB
--- document, with inactive rows already filtered out, so the API route is a
--- pass-through and the site never sees CMS bookkeeping columns.
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.public_page_payload(p_page_slug TEXT)
-RETURNS JSONB
-LANGUAGE plpgsql
-STABLE
-AS $$
-DECLARE
-  v_page_id BIGINT;
-  v_hero_id BIGINT;
-  v_result  JSONB;
-BEGIN
-  SELECT id INTO v_page_id FROM cms.pages WHERE slug = btrim(p_page_slug) AND is_active;
-
-  IF v_page_id IS NULL THEN
-    RETURN NULL;
-  END IF;
-
-  SELECT h.id INTO v_hero_id
-    FROM cms.hero_sections h
-    JOIN cms.page_sections s ON s.id = h.section_id
-   WHERE s.page_id = v_page_id;
-
-  SELECT jsonb_build_object(
-    'slug', p.slug,
-    'name', p.name,
-    'route', p.route,
-
-    'settings', (
-      SELECT jsonb_build_object(
-        'brandName', st.brand_name,
-        'legalName', st.legal_name,
-        'address', st.address,
-        'phone', st.phone,
-        'email', st.email,
-        'searchPlaceholder', st.search_placeholder,
-        'logoUrl', lm.url,
-        'logoAlt', lm.alt_text,
-        'footerLogoUrl', fm.url,
-        'footerLogoAlt', fm.alt_text
-      )
-        FROM cms.site_settings st
-        LEFT JOIN cms.media_assets lm ON lm.id = st.logo_media_id
-        LEFT JOIN cms.media_assets fm ON fm.id = st.footer_logo_media_id
-       WHERE st.id
-    ),
-
-    'seo', (
-      SELECT jsonb_build_object(
-        'title', se.meta_title,
-        'description', se.meta_description,
-        'keywords', to_jsonb(se.meta_keywords),
-        'canonicalUrl', se.canonical_url,
-        'ogTitle', coalesce(se.og_title, se.meta_title),
-        'ogDescription', coalesce(se.og_description, se.meta_description),
-        'ogImageUrl', om.url,
-        'robots', se.robots
-      )
-        FROM cms.seo_metadata se
-        LEFT JOIN cms.media_assets om ON om.id = se.og_image_media_id
-       WHERE se.page_id = v_page_id
-    ),
-
-    'sections', coalesce((
-      SELECT jsonb_agg(jsonb_build_object('key', s.section_key, 'name', s.name)
-                       ORDER BY s.display_order, s.id)
-        FROM cms.page_sections s
-       WHERE s.page_id = v_page_id AND s.is_active
-    ), '[]'::jsonb),
-
-    'navigation', coalesce((
-      SELECT jsonb_object_agg(mn.menu_key, items)
-        FROM (
-          SELECT i.menu_id,
-                 jsonb_agg(jsonb_build_object(
-                   'id', i.id,
-                   'label', i.label,
-                   'href', i.href,
-                   'iconUrl', md.url,
-                   'newTab', i.opens_in_new_tab
-                 ) ORDER BY i.display_order, i.id) AS items
-            FROM cms.navigation_items i
-            LEFT JOIN cms.media_assets md ON md.id = i.icon_media_id
-           WHERE i.is_active AND i.parent_id IS NULL
-           GROUP BY i.menu_id
-        ) grouped
-        JOIN cms.navigation_menus mn ON mn.id = grouped.menu_id
-       WHERE mn.is_active
-    ), '{}'::jsonb),
-
-    'hero', (
-      SELECT jsonb_build_object(
-        'titleLead', h.title_lead,
-        'subtext', jsonb_build_array(h.subtext_line_1, h.subtext_line_2),
-        'watermarkLeft', h.watermark_left,
-        'watermarkRight', h.watermark_right,
-        'mockupUrl', hm.url,
-        'mockupAlt', hm.alt_text,
-        'rotatingLines', coalesce((
-          SELECT jsonb_agg(jsonb_build_array(l.line_1, l.line_2) ORDER BY l.display_order, l.id)
-            FROM cms.hero_rotating_lines l
-           WHERE l.hero_id = h.id AND l.is_active
-        ), '[]'::jsonb),
-        'kpis', coalesce((
-          SELECT jsonb_agg(jsonb_build_object(
-                   'key', k.kpi_key,
-                   'kind', k.kind,
-                   'value', k.value,
-                   'label', k.label,
-                   'iconUrl', km.url
-                 ) ORDER BY k.display_order, k.id)
-            FROM cms.hero_kpis k
-            LEFT JOIN cms.media_assets km ON km.id = k.icon_media_id
-           WHERE k.hero_id = h.id AND k.is_active
-        ), '[]'::jsonb),
-        'form', jsonb_build_object(
-          'nameLabel', h.form_name_label,
-          'namePlaceholder', h.form_name_placeholder,
-          'mobileLabel', h.form_mobile_label,
-          'mobilePlaceholder', h.form_mobile_placeholder,
-          'mobileHelp', h.form_mobile_help,
-          'consent', h.form_consent_label,
-          'submit', h.form_submit_label
-        ),
-        'formMobile', jsonb_build_object(
-          'nameLabel', h.form_name_label_mobile,
-          'namePlaceholder', h.form_name_placeholder_mobile,
-          'mobileLabel', h.form_mobile_label_mobile,
-          'mobilePlaceholder', h.form_mobile_placeholder_mobile
-        )
-      )
-        FROM cms.hero_sections h
-        LEFT JOIN cms.media_assets hm ON hm.id = h.mockup_media_id
-       WHERE h.id = v_hero_id
-    )
-  )
-  INTO v_result
-  FROM cms.pages p
-  WHERE p.id = v_page_id;
-
-  RETURN v_result;
-END;
-$$;
 
 INSERT INTO cms.schema_migrations (filename) VALUES ('002_functions.sql');
 
@@ -2426,6 +1124,10 @@ INSERT INTO cms.schema_migrations (filename) VALUES ('003_home_schema.sql');
 -- ==========================================================================
 -- MIGRATION 004_home_functions.sql
 -- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
 -- ============================================================================
 -- 004_home_functions.sql — shared helpers, and CRUD for the first half of the
 -- home-page folds. 005 continues with the rest; 006 rebuilds the public
@@ -2461,935 +1163,16 @@ INSERT INTO cms.schema_migrations (filename) VALUES ('003_home_schema.sql');
 
 SET search_path = cms, public;
 
--- ---------------------------------------------------------------------------
--- section_id_for — resolve a page slug + section key to a section id.
---
--- The dashboard and the API address sections by their stable keys
--- ('home', 'ipos') rather than by numeric id, so a seeded environment and a
--- freshly migrated one behave the same.
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.section_id_for(p_page_slug TEXT, p_section_key TEXT)
-RETURNS BIGINT
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT s.id
-    FROM cms.page_sections s
-    JOIN cms.pages p ON p.id = s.page_id
-   WHERE p.slug = btrim(p_page_slug)
-     AND s.section_key = btrim(p_section_key);
-$$;
-
--- ---------------------------------------------------------------------------
--- reorder_rows — renumber display_order from an ordered id array.
---
--- Rejects a list that is not exactly the parent's current id set. That matters
--- more than it looks: a dashboard holding a stale list would otherwise silently
--- renumber some rows and leave others behind, and the mismatch would only show
--- up on the live page.
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.reorder_rows(
-  p_table      REGCLASS,
-  p_parent_col TEXT,
-  p_parent_id  BIGINT,
-  p_ids        BIGINT[]
-)
-RETURNS VOID
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_expected BIGINT;
-  v_given    BIGINT;
-BEGIN
-  IF p_parent_col !~ '^[a-z_]+$' THEN
-    RAISE EXCEPTION 'Refusing an unexpected parent column name: %', p_parent_col;
-  END IF;
-
-  IF p_ids IS NULL OR array_length(p_ids, 1) IS NULL THEN
-    RETURN;  -- nothing to order
-  END IF;
-
-  IF EXISTS (SELECT 1 FROM unnest(p_ids) AS t(id) GROUP BY t.id HAVING count(*) > 1) THEN
-    RAISE EXCEPTION 'Reorder list contains the same id twice'
-      USING ERRCODE = 'unique_violation';
-  END IF;
-
-  EXECUTE format(
-    'SELECT count(*) FROM %s WHERE %I = $1', p_table, p_parent_col
-  ) INTO v_expected USING p_parent_id;
-
-  EXECUTE format(
-    'SELECT count(*) FROM %s WHERE %I = $1 AND id = ANY($2)', p_table, p_parent_col
-  ) INTO v_given USING p_parent_id, p_ids;
-
-  IF v_given <> array_length(p_ids, 1) THEN
-    RAISE EXCEPTION 'Reorder list contains a row that does not belong to parent %', p_parent_id
-      USING ERRCODE = 'foreign_key_violation';
-  END IF;
-
-  IF v_expected <> array_length(p_ids, 1) THEN
-    RAISE EXCEPTION 'Reorder list is incomplete: parent % has % rows, % were given',
-      p_parent_id, v_expected, array_length(p_ids, 1)
-      USING ERRCODE = 'cardinality_violation';
-  END IF;
-
-  EXECUTE format(
-    'UPDATE %s AS r SET display_order = t.position
-       FROM (SELECT id, ordinality::INTEGER AS position
-               FROM unnest($1) WITH ORDINALITY AS u(id, ordinality)) AS t
-      WHERE r.id = t.id', p_table
-  ) USING p_ids;
-END;
-$$;
-
--- The same, for the three site-level tables that have no parent column.
-CREATE OR REPLACE FUNCTION cms.reorder_rows_global(p_table REGCLASS, p_ids BIGINT[])
-RETURNS VOID
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_expected BIGINT;
-  v_given    BIGINT;
-BEGIN
-  IF p_ids IS NULL OR array_length(p_ids, 1) IS NULL THEN
-    RETURN;
-  END IF;
-
-  EXECUTE format('SELECT count(*) FROM %s', p_table) INTO v_expected;
-  EXECUTE format('SELECT count(*) FROM %s WHERE id = ANY($1)', p_table)
-    INTO v_given USING p_ids;
-
-  IF v_given <> array_length(p_ids, 1) OR v_expected <> array_length(p_ids, 1) THEN
-    RAISE EXCEPTION 'Reorder list does not match the table contents'
-      USING ERRCODE = 'cardinality_violation';
-  END IF;
-
-  EXECUTE format(
-    'UPDATE %s AS r SET display_order = t.position
-       FROM (SELECT id, ordinality::INTEGER AS position
-               FROM unnest($1) WITH ORDINALITY AS u(id, ordinality)) AS t
-      WHERE r.id = t.id', p_table
-  ) USING p_ids;
-END;
-$$;
-
--- ===========================================================================
--- section_blocks — the shared shell. Singleton per section, so _get and
--- _update only, and _update upserts: a fold whose row does not exist yet must
--- still be editable without a separate "create" step in the dashboard.
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.section_block_get(p_page_slug TEXT, p_section_key TEXT)
-RETURNS cms.section_blocks
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT b.*
-    FROM cms.section_blocks b
-   WHERE b.section_id = cms.section_id_for(p_page_slug, p_section_key);
-$$;
-
-CREATE OR REPLACE FUNCTION cms.section_block_update(
-  p_page_slug                  TEXT,
-  p_section_key                TEXT,
-  p_eyebrow                    TEXT    DEFAULT '',
-  p_title                      TEXT    DEFAULT '',
-  p_title_lines                TEXT[]  DEFAULT '{}',
-  p_subtitle                   TEXT    DEFAULT '',
-  p_subtitle_mobile            TEXT    DEFAULT '',
-  p_description                TEXT    DEFAULT '',
-  p_title_break_after          INTEGER DEFAULT NULL,
-  p_subtitle_break_after       INTEGER DEFAULT NULL,
-  p_align                      TEXT    DEFAULT 'start',
-  p_tone                       TEXT    DEFAULT 'light',
-  p_cta_label                  TEXT    DEFAULT '',
-  p_cta_label_mobile           TEXT    DEFAULT '',
-  p_cta_href                   TEXT    DEFAULT NULL,
-  p_cta_visible                BOOLEAN DEFAULT TRUE,
-  p_secondary_cta_label        TEXT    DEFAULT '',
-  p_secondary_cta_href         TEXT    DEFAULT NULL,
-  p_secondary_cta_visible      BOOLEAN DEFAULT FALSE,
-  p_arrow_href                 TEXT    DEFAULT NULL,
-  p_arrow_label                TEXT    DEFAULT '',
-  p_image_media_id             BIGINT  DEFAULT NULL,
-  p_image_mobile_media_id      BIGINT  DEFAULT NULL,
-  p_background_media_id        BIGINT  DEFAULT NULL,
-  p_background_mobile_media_id BIGINT  DEFAULT NULL,
-  p_background_color           TEXT    DEFAULT ''
-)
-RETURNS cms.section_blocks
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_section_id BIGINT;
-  v_row        cms.section_blocks;
-BEGIN
-  v_section_id := cms.section_id_for(p_page_slug, p_section_key);
-
-  IF v_section_id IS NULL THEN
-    RAISE EXCEPTION 'Section %/% not found', p_page_slug, p_section_key
-      USING ERRCODE = 'no_data_found';
-  END IF;
-
-  INSERT INTO cms.section_blocks (
-    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
-    title_break_after, subtitle_break_after, align, tone,
-    cta_label, cta_label_mobile, cta_href, cta_visible,
-    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
-    arrow_href, arrow_label,
-    image_media_id, image_mobile_media_id,
-    background_media_id, background_mobile_media_id, background_color
-  )
-  VALUES (
-    v_section_id, coalesce(p_eyebrow, ''), coalesce(p_title, ''),
-    coalesce(p_title_lines, '{}'), coalesce(p_subtitle, ''),
-    coalesce(p_subtitle_mobile, ''), coalesce(p_description, ''),
-    p_title_break_after, p_subtitle_break_after,
-    coalesce(nullif(btrim(p_align), ''), 'start'),
-    coalesce(nullif(btrim(p_tone), ''), 'light'),
-    coalesce(p_cta_label, ''), coalesce(p_cta_label_mobile, ''),
-    nullif(btrim(coalesce(p_cta_href, '')), ''), coalesce(p_cta_visible, TRUE),
-    coalesce(p_secondary_cta_label, ''),
-    nullif(btrim(coalesce(p_secondary_cta_href, '')), ''),
-    coalesce(p_secondary_cta_visible, FALSE),
-    nullif(btrim(coalesce(p_arrow_href, '')), ''), coalesce(p_arrow_label, ''),
-    p_image_media_id, p_image_mobile_media_id,
-    p_background_media_id, p_background_mobile_media_id,
-    coalesce(btrim(p_background_color), '')
-  )
-  ON CONFLICT (section_id) DO UPDATE SET
-    eyebrow                    = EXCLUDED.eyebrow,
-    title                      = EXCLUDED.title,
-    title_lines                = EXCLUDED.title_lines,
-    subtitle                   = EXCLUDED.subtitle,
-    subtitle_mobile            = EXCLUDED.subtitle_mobile,
-    description                = EXCLUDED.description,
-    title_break_after          = EXCLUDED.title_break_after,
-    subtitle_break_after       = EXCLUDED.subtitle_break_after,
-    align                      = EXCLUDED.align,
-    tone                       = EXCLUDED.tone,
-    cta_label                  = EXCLUDED.cta_label,
-    cta_label_mobile           = EXCLUDED.cta_label_mobile,
-    cta_href                   = EXCLUDED.cta_href,
-    cta_visible                = EXCLUDED.cta_visible,
-    secondary_cta_label        = EXCLUDED.secondary_cta_label,
-    secondary_cta_href         = EXCLUDED.secondary_cta_href,
-    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
-    arrow_href                 = EXCLUDED.arrow_href,
-    arrow_label                = EXCLUDED.arrow_label,
-    image_media_id             = EXCLUDED.image_media_id,
-    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
-    background_media_id        = EXCLUDED.background_media_id,
-    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
-    background_color           = EXCLUDED.background_color
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
--- ===========================================================================
--- section_tabs
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.tab_create(
-  p_section_id             BIGINT,
-  p_tab_key                TEXT,
-  p_label                  TEXT,
-  p_transition_duration_ms INTEGER DEFAULT NULL,
-  p_transition_easing      TEXT    DEFAULT NULL,
-  p_display_order          INTEGER DEFAULT NULL
-)
-RETURNS cms.section_tabs
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.section_tabs;
-BEGIN
-  INSERT INTO cms.section_tabs (
-    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
-  )
-  VALUES (
-    p_section_id, btrim(p_tab_key), btrim(p_label),
-    p_transition_duration_ms, nullif(btrim(coalesce(p_transition_easing, '')), ''),
-    -- Appended to the end unless a position is given, so a newly added tab
-    -- never displaces the existing run.
-    coalesce(p_display_order,
-             (SELECT coalesce(max(display_order), 0) + 1
-                FROM cms.section_tabs WHERE section_id = p_section_id))
-  )
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.tab_get(p_id BIGINT)
-RETURNS cms.section_tabs
-LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.section_tabs WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.tab_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.section_tabs
-LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.section_tabs
-   WHERE section_id = p_section_id
-     AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.tab_update(
-  p_id                     BIGINT,
-  p_label                  TEXT,
-  p_transition_duration_ms INTEGER DEFAULT NULL,
-  p_transition_easing      TEXT    DEFAULT NULL
-)
-RETURNS cms.section_tabs
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.section_tabs;
-BEGIN
-  UPDATE cms.section_tabs
-     SET label                  = btrim(p_label),
-         transition_duration_ms = p_transition_duration_ms,
-         transition_easing      = nullif(btrim(coalesce(p_transition_easing, '')), '')
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Tab % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.tab_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  DELETE FROM cms.section_tabs WHERE id = p_id;
-  RETURN FOUND;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.tab_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.section_tabs
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.section_tabs;
-BEGIN
-  UPDATE cms.section_tabs SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Tab % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.tab_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.section_tabs
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.section_tabs', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.section_tabs
-                WHERE section_id = p_section_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- stat_items
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.stat_create(
-  p_section_id    BIGINT,
-  p_value         TEXT,
-  p_label         TEXT    DEFAULT '',
-  p_label_lines   TEXT[]  DEFAULT '{}',
-  p_description   TEXT    DEFAULT '',
-  p_icon_media_id BIGINT  DEFAULT NULL,
-  p_owner_key     TEXT    DEFAULT 'default',
-  p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.stat_items
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.stat_items;
-BEGIN
-  INSERT INTO cms.stat_items (
-    section_id, owner_key, value, label, label_lines, description, icon_media_id, display_order
-  )
-  VALUES (
-    p_section_id, coalesce(nullif(btrim(p_owner_key), ''), 'default'),
-    btrim(p_value), coalesce(p_label, ''), coalesce(p_label_lines, '{}'),
-    coalesce(p_description, ''), p_icon_media_id,
-    coalesce(p_display_order,
-             (SELECT coalesce(max(display_order), 0) + 1
-                FROM cms.stat_items WHERE section_id = p_section_id))
-  )
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stat_get(p_id BIGINT)
-RETURNS cms.stat_items
-LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.stat_items WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.stat_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.stat_items
-LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.stat_items
-   WHERE section_id = p_section_id AND (NOT p_only_active OR is_active)
-   ORDER BY owner_key, display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stat_update(
-  p_id            BIGINT,
-  p_value         TEXT,
-  p_label         TEXT    DEFAULT '',
-  p_label_lines   TEXT[]  DEFAULT '{}',
-  p_description   TEXT    DEFAULT '',
-  p_icon_media_id BIGINT  DEFAULT NULL
-)
-RETURNS cms.stat_items
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.stat_items;
-BEGIN
-  UPDATE cms.stat_items
-     SET value = btrim(p_value), label = coalesce(p_label, ''),
-         label_lines = coalesce(p_label_lines, '{}'),
-         description = coalesce(p_description, ''), icon_media_id = p_icon_media_id
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Stat % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stat_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.stat_items WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.stat_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.stat_items
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.stat_items;
-BEGIN
-  UPDATE cms.stat_items SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Stat % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stat_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.stat_items
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.stat_items', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.stat_items
-                WHERE section_id = p_section_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- ticker_items — Market Pulse
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.ticker_create(
-  p_section_id    BIGINT,
-  p_name          TEXT,
-  p_price         TEXT    DEFAULT '',
-  p_change        TEXT    DEFAULT '',
-  p_direction     TEXT    DEFAULT 'up',
-  p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.ticker_items
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.ticker_items;
-BEGIN
-  INSERT INTO cms.ticker_items (section_id, name, price, change, direction, display_order)
-  VALUES (
-    p_section_id, btrim(p_name), coalesce(p_price, ''), coalesce(p_change, ''),
-    coalesce(nullif(btrim(p_direction), ''), 'up'),
-    coalesce(p_display_order,
-             (SELECT coalesce(max(display_order), 0) + 1
-                FROM cms.ticker_items WHERE section_id = p_section_id))
-  )
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.ticker_get(p_id BIGINT)
-RETURNS cms.ticker_items
-LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.ticker_items WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.ticker_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.ticker_items
-LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.ticker_items
-   WHERE section_id = p_section_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.ticker_update(
-  p_id        BIGINT,
-  p_name      TEXT,
-  p_price     TEXT DEFAULT '',
-  p_change    TEXT DEFAULT '',
-  p_direction TEXT DEFAULT 'up'
-)
-RETURNS cms.ticker_items
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.ticker_items;
-BEGIN
-  UPDATE cms.ticker_items
-     SET name = btrim(p_name), price = coalesce(p_price, ''),
-         change = coalesce(p_change, ''),
-         direction = coalesce(nullif(btrim(p_direction), ''), 'up')
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Ticker item % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.ticker_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.ticker_items WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.ticker_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.ticker_items
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.ticker_items;
-BEGIN
-  UPDATE cms.ticker_items SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Ticker item % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.ticker_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.ticker_items
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.ticker_items', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.ticker_items
-                WHERE section_id = p_section_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- bento_cards — Explore our world
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.bento_card_create(
-  p_section_id             BIGINT,
-  p_card_key               TEXT,
-  p_title_lines            TEXT[]  DEFAULT '{}',
-  p_href                   TEXT    DEFAULT NULL,
-  p_leverage_upto          TEXT    DEFAULT NULL,
-  p_leverage_value         TEXT    DEFAULT NULL,
-  p_leverage_label         TEXT    DEFAULT NULL,
-  p_art_media_id           BIGINT  DEFAULT NULL,
-  p_art_secondary_media_id BIGINT  DEFAULT NULL,
-  p_display_order          INTEGER DEFAULT NULL
-)
-RETURNS cms.bento_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.bento_cards;
-BEGIN
-  INSERT INTO cms.bento_cards (
-    section_id, card_key, title_lines, href,
-    leverage_upto, leverage_value, leverage_label,
-    art_media_id, art_secondary_media_id, display_order
-  )
-  VALUES (
-    p_section_id, btrim(p_card_key), coalesce(p_title_lines, '{}'),
-    nullif(btrim(coalesce(p_href, '')), ''),
-    nullif(btrim(coalesce(p_leverage_upto, '')), ''),
-    nullif(btrim(coalesce(p_leverage_value, '')), ''),
-    nullif(btrim(coalesce(p_leverage_label, '')), ''),
-    p_art_media_id, p_art_secondary_media_id,
-    coalesce(p_display_order,
-             (SELECT coalesce(max(display_order), 0) + 1
-                FROM cms.bento_cards WHERE section_id = p_section_id))
-  )
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.bento_card_get(p_id BIGINT)
-RETURNS cms.bento_cards
-LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.bento_cards WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.bento_card_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.bento_cards
-LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.bento_cards
-   WHERE section_id = p_section_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.bento_card_update(
-  p_id                     BIGINT,
-  p_title_lines            TEXT[]  DEFAULT '{}',
-  p_href                   TEXT    DEFAULT NULL,
-  p_leverage_upto          TEXT    DEFAULT NULL,
-  p_leverage_value         TEXT    DEFAULT NULL,
-  p_leverage_label         TEXT    DEFAULT NULL,
-  p_art_media_id           BIGINT  DEFAULT NULL,
-  p_art_secondary_media_id BIGINT  DEFAULT NULL
-)
-RETURNS cms.bento_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.bento_cards;
-BEGIN
-  UPDATE cms.bento_cards
-     SET title_lines            = coalesce(p_title_lines, '{}'),
-         href                   = nullif(btrim(coalesce(p_href, '')), ''),
-         leverage_upto          = nullif(btrim(coalesce(p_leverage_upto, '')), ''),
-         leverage_value         = nullif(btrim(coalesce(p_leverage_value, '')), ''),
-         leverage_label         = nullif(btrim(coalesce(p_leverage_label, '')), ''),
-         art_media_id           = p_art_media_id,
-         art_secondary_media_id = p_art_secondary_media_id
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Bento card % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.bento_card_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.bento_cards WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.bento_card_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.bento_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.bento_cards;
-BEGIN
-  UPDATE cms.bento_cards SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Bento card % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.bento_card_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.bento_cards
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.bento_cards', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.bento_cards
-                WHERE section_id = p_section_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- ipo_items — parented by tab
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.ipo_create(
-  p_tab_id              BIGINT,
-  p_name                TEXT,
-  p_status              TEXT    DEFAULT '',
-  p_date_range          TEXT    DEFAULT '',
-  p_price_band          TEXT    DEFAULT '',
-  p_issue_size          TEXT    DEFAULT '',
-  p_min_investment      TEXT    DEFAULT '',
-  p_min_investment_unit TEXT    DEFAULT '',
-  p_listing_note        TEXT    DEFAULT '',
-  p_listing_date        TEXT    DEFAULT '',
-  p_closing_note        TEXT    DEFAULT '',
-  p_closing_date        TEXT    DEFAULT '',
-  p_apply_label         TEXT    DEFAULT 'Apply',
-  p_know_more_label     TEXT    DEFAULT 'Know More',
-  p_apply_href          TEXT    DEFAULT NULL,
-  p_know_more_href      TEXT    DEFAULT NULL,
-  p_display_order       INTEGER DEFAULT NULL
-)
-RETURNS cms.ipo_items
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.ipo_items;
-BEGIN
-  INSERT INTO cms.ipo_items (
-    tab_id, name, status, date_range, price_band, issue_size,
-    min_investment, min_investment_unit, listing_note, listing_date,
-    closing_note, closing_date, apply_label, know_more_label,
-    apply_href, know_more_href, display_order
-  )
-  VALUES (
-    p_tab_id, btrim(p_name), coalesce(p_status, ''), coalesce(p_date_range, ''),
-    coalesce(p_price_band, ''), coalesce(p_issue_size, ''),
-    coalesce(p_min_investment, ''), coalesce(p_min_investment_unit, ''),
-    coalesce(p_listing_note, ''), coalesce(p_listing_date, ''),
-    coalesce(p_closing_note, ''), coalesce(p_closing_date, ''),
-    coalesce(nullif(btrim(p_apply_label), ''), 'Apply'),
-    coalesce(nullif(btrim(p_know_more_label), ''), 'Know More'),
-    nullif(btrim(coalesce(p_apply_href, '')), ''),
-    nullif(btrim(coalesce(p_know_more_href, '')), ''),
-    coalesce(p_display_order,
-             (SELECT coalesce(max(display_order), 0) + 1
-                FROM cms.ipo_items WHERE tab_id = p_tab_id))
-  )
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.ipo_get(p_id BIGINT)
-RETURNS cms.ipo_items
-LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.ipo_items WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.ipo_list(p_tab_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.ipo_items
-LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.ipo_items
-   WHERE tab_id = p_tab_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.ipo_update(
-  p_id                  BIGINT,
-  p_name                TEXT,
-  p_status              TEXT DEFAULT '',
-  p_date_range          TEXT DEFAULT '',
-  p_price_band          TEXT DEFAULT '',
-  p_issue_size          TEXT DEFAULT '',
-  p_min_investment      TEXT DEFAULT '',
-  p_min_investment_unit TEXT DEFAULT '',
-  p_listing_note        TEXT DEFAULT '',
-  p_listing_date        TEXT DEFAULT '',
-  p_closing_note        TEXT DEFAULT '',
-  p_closing_date        TEXT DEFAULT '',
-  p_apply_label         TEXT DEFAULT 'Apply',
-  p_know_more_label     TEXT DEFAULT 'Know More',
-  p_apply_href          TEXT DEFAULT NULL,
-  p_know_more_href      TEXT DEFAULT NULL
-)
-RETURNS cms.ipo_items
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.ipo_items;
-BEGIN
-  UPDATE cms.ipo_items
-     SET name = btrim(p_name), status = coalesce(p_status, ''),
-         date_range = coalesce(p_date_range, ''), price_band = coalesce(p_price_band, ''),
-         issue_size = coalesce(p_issue_size, ''),
-         min_investment = coalesce(p_min_investment, ''),
-         min_investment_unit = coalesce(p_min_investment_unit, ''),
-         listing_note = coalesce(p_listing_note, ''),
-         listing_date = coalesce(p_listing_date, ''),
-         closing_note = coalesce(p_closing_note, ''),
-         closing_date = coalesce(p_closing_date, ''),
-         apply_label = coalesce(nullif(btrim(p_apply_label), ''), 'Apply'),
-         know_more_label = coalesce(nullif(btrim(p_know_more_label), ''), 'Know More'),
-         apply_href = nullif(btrim(coalesce(p_apply_href, '')), ''),
-         know_more_href = nullif(btrim(coalesce(p_know_more_href, '')), '')
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'IPO % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.ipo_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.ipo_items WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.ipo_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.ipo_items
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.ipo_items;
-BEGIN
-  UPDATE cms.ipo_items SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'IPO % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.ipo_reorder(p_tab_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.ipo_items
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.ipo_items', 'tab_id', p_tab_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.ipo_items WHERE tab_id = p_tab_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- offering_cards — Fund It, Protect It. Parented by tab.
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.offering_create(
-  p_tab_id              BIGINT,
-  p_slug                TEXT,
-  p_title               TEXT,
-  p_lede                TEXT    DEFAULT '',
-  p_highlight_lead      TEXT    DEFAULT '',
-  p_highlight           TEXT    DEFAULT '',
-  p_cta_label           TEXT    DEFAULT '',
-  p_cta_label_mobile    TEXT    DEFAULT '',
-  p_cta_href            TEXT    DEFAULT NULL,
-  p_mobile_order        INTEGER DEFAULT 0,
-  p_art_media_id        BIGINT  DEFAULT NULL,
-  p_art_mobile_media_id BIGINT  DEFAULT NULL,
-  p_display_order       INTEGER DEFAULT NULL
-)
-RETURNS cms.offering_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.offering_cards;
-BEGIN
-  INSERT INTO cms.offering_cards (
-    tab_id, slug, title, lede, highlight_lead, highlight,
-    cta_label, cta_label_mobile, cta_href, mobile_order,
-    art_media_id, art_mobile_media_id, display_order
-  )
-  VALUES (
-    p_tab_id, btrim(p_slug), btrim(p_title), coalesce(p_lede, ''),
-    coalesce(p_highlight_lead, ''), coalesce(p_highlight, ''),
-    coalesce(p_cta_label, ''), coalesce(p_cta_label_mobile, ''),
-    nullif(btrim(coalesce(p_cta_href, '')), ''), coalesce(p_mobile_order, 0),
-    p_art_media_id, p_art_mobile_media_id,
-    coalesce(p_display_order,
-             (SELECT coalesce(max(display_order), 0) + 1
-                FROM cms.offering_cards WHERE tab_id = p_tab_id))
-  )
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.offering_get(p_id BIGINT)
-RETURNS cms.offering_cards
-LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.offering_cards WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.offering_list(p_tab_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.offering_cards
-LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.offering_cards
-   WHERE tab_id = p_tab_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.offering_update(
-  p_id                  BIGINT,
-  p_title               TEXT,
-  p_lede                TEXT    DEFAULT '',
-  p_highlight_lead      TEXT    DEFAULT '',
-  p_highlight           TEXT    DEFAULT '',
-  p_cta_label           TEXT    DEFAULT '',
-  p_cta_label_mobile    TEXT    DEFAULT '',
-  p_cta_href            TEXT    DEFAULT NULL,
-  p_mobile_order        INTEGER DEFAULT 0,
-  p_art_media_id        BIGINT  DEFAULT NULL,
-  p_art_mobile_media_id BIGINT  DEFAULT NULL
-)
-RETURNS cms.offering_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.offering_cards;
-BEGIN
-  UPDATE cms.offering_cards
-     SET title = btrim(p_title), lede = coalesce(p_lede, ''),
-         highlight_lead = coalesce(p_highlight_lead, ''),
-         highlight = coalesce(p_highlight, ''),
-         cta_label = coalesce(p_cta_label, ''),
-         cta_label_mobile = coalesce(p_cta_label_mobile, ''),
-         cta_href = nullif(btrim(coalesce(p_cta_href, '')), ''),
-         mobile_order = coalesce(p_mobile_order, 0),
-         art_media_id = p_art_media_id,
-         art_mobile_media_id = p_art_mobile_media_id
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Offering card % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.offering_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.offering_cards WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.offering_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.offering_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.offering_cards;
-BEGIN
-  UPDATE cms.offering_cards SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Offering card % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.offering_reorder(p_tab_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.offering_cards
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.offering_cards', 'tab_id', p_tab_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.offering_cards WHERE tab_id = p_tab_id ORDER BY display_order, id;
-END;
-$$;
-
 INSERT INTO cms.schema_migrations (filename) VALUES ('004_home_functions.sql');
 
 
 -- ==========================================================================
 -- MIGRATION 005_home_functions_2.sql
 -- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
 -- ============================================================================
 -- 005_home_functions_2.sql — CRUD for the remaining home-page folds.
 --
@@ -3401,1280 +1184,16 @@ INSERT INTO cms.schema_migrations (filename) VALUES ('004_home_functions.sql');
 
 SET search_path = cms, public;
 
--- ===========================================================================
--- purpose_cards — Invest with a purpose
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.purpose_card_create(
-  p_section_id    BIGINT,
-  p_slug          TEXT,
-  p_title         TEXT,
-  p_lede          TEXT    DEFAULT '',
-  p_cta_label     TEXT    DEFAULT '',
-  p_cta_href      TEXT    DEFAULT NULL,
-  p_art_media_id  BIGINT  DEFAULT NULL,
-  p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.purpose_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.purpose_cards;
-BEGIN
-  INSERT INTO cms.purpose_cards (section_id, slug, title, lede, cta_label, cta_href, art_media_id, display_order)
-  VALUES (
-    p_section_id, btrim(p_slug), btrim(p_title), coalesce(p_lede, ''),
-    coalesce(p_cta_label, ''), nullif(btrim(coalesce(p_cta_href, '')), ''), p_art_media_id,
-    coalesce(p_display_order,
-             (SELECT coalesce(max(display_order), 0) + 1
-                FROM cms.purpose_cards WHERE section_id = p_section_id))
-  )
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_card_get(p_id BIGINT)
-RETURNS cms.purpose_cards LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.purpose_cards WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_card_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.purpose_cards LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.purpose_cards
-   WHERE section_id = p_section_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_card_update(
-  p_id           BIGINT,
-  p_title        TEXT,
-  p_lede         TEXT   DEFAULT '',
-  p_cta_label    TEXT   DEFAULT '',
-  p_cta_href     TEXT   DEFAULT NULL,
-  p_art_media_id BIGINT DEFAULT NULL
-)
-RETURNS cms.purpose_cards LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.purpose_cards;
-BEGIN
-  UPDATE cms.purpose_cards
-     SET title = btrim(p_title), lede = coalesce(p_lede, ''),
-         cta_label = coalesce(p_cta_label, ''),
-         cta_href = nullif(btrim(coalesce(p_cta_href, '')), ''),
-         art_media_id = p_art_media_id
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Purpose card % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_card_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.purpose_cards WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_card_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.purpose_cards LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.purpose_cards;
-BEGIN
-  UPDATE cms.purpose_cards SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Purpose card % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_card_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.purpose_cards LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.purpose_cards', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.purpose_cards
-                WHERE section_id = p_section_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- purpose_card_points — bullets, parented by card
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.purpose_point_create(
-  p_card_id BIGINT, p_text TEXT, p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.purpose_card_points LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.purpose_card_points;
-BEGIN
-  INSERT INTO cms.purpose_card_points (card_id, text, display_order)
-  VALUES (p_card_id, btrim(p_text),
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.purpose_card_points WHERE card_id = p_card_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_point_get(p_id BIGINT)
-RETURNS cms.purpose_card_points LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.purpose_card_points WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_point_list(p_card_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.purpose_card_points LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.purpose_card_points
-   WHERE card_id = p_card_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_point_update(p_id BIGINT, p_text TEXT)
-RETURNS cms.purpose_card_points LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.purpose_card_points;
-BEGIN
-  UPDATE cms.purpose_card_points SET text = btrim(p_text) WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Purpose point % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_point_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.purpose_card_points WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_point_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.purpose_card_points LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.purpose_card_points;
-BEGIN
-  UPDATE cms.purpose_card_points SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Purpose point % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_point_reorder(p_card_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.purpose_card_points LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.purpose_card_points', 'card_id', p_card_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.purpose_card_points
-                WHERE card_id = p_card_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- platform_steps
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.platform_step_create(
-  p_tab_id BIGINT, p_title TEXT, p_body TEXT DEFAULT '', p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.platform_steps LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.platform_steps;
-BEGIN
-  INSERT INTO cms.platform_steps (tab_id, title, body, display_order)
-  VALUES (p_tab_id, btrim(p_title), coalesce(p_body, ''),
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.platform_steps WHERE tab_id = p_tab_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.platform_step_get(p_id BIGINT)
-RETURNS cms.platform_steps LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.platform_steps WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.platform_step_list(p_tab_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.platform_steps LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.platform_steps
-   WHERE tab_id = p_tab_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.platform_step_update(p_id BIGINT, p_title TEXT, p_body TEXT DEFAULT '')
-RETURNS cms.platform_steps LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.platform_steps;
-BEGIN
-  UPDATE cms.platform_steps SET title = btrim(p_title), body = coalesce(p_body, '')
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Platform step % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.platform_step_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.platform_steps WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.platform_step_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.platform_steps LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.platform_steps;
-BEGIN
-  UPDATE cms.platform_steps SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Platform step % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.platform_step_reorder(p_tab_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.platform_steps LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.platform_steps', 'tab_id', p_tab_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.platform_steps WHERE tab_id = p_tab_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- platform_panels
---
--- step_index is unique per tab, so _create upserts on it: re-pointing the
--- panel shown for step 2 is an edit, not a second row.
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.platform_panel_create(
-  p_tab_id BIGINT, p_media_id BIGINT DEFAULT NULL,
-  p_step_index INTEGER DEFAULT 0, p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.platform_panels LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.platform_panels;
-BEGIN
-  INSERT INTO cms.platform_panels (tab_id, media_id, step_index, display_order)
-  VALUES (p_tab_id, p_media_id, coalesce(p_step_index, 0),
-          coalesce(p_display_order, coalesce(p_step_index, 0) + 1))
-  ON CONFLICT (tab_id, step_index) DO UPDATE
-     SET media_id = EXCLUDED.media_id, display_order = EXCLUDED.display_order
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.platform_panel_get(p_id BIGINT)
-RETURNS cms.platform_panels LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.platform_panels WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.platform_panel_list(p_tab_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.platform_panels LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.platform_panels
-   WHERE tab_id = p_tab_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, step_index, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.platform_panel_update(
-  p_id BIGINT, p_media_id BIGINT DEFAULT NULL, p_step_index INTEGER DEFAULT NULL
-)
-RETURNS cms.platform_panels LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.platform_panels;
-BEGIN
-  UPDATE cms.platform_panels
-     SET media_id = p_media_id, step_index = coalesce(p_step_index, step_index)
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Platform panel % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.platform_panel_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.platform_panels WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.platform_panel_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.platform_panels LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.platform_panels;
-BEGIN
-  UPDATE cms.platform_panels SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Platform panel % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.platform_panel_reorder(p_tab_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.platform_panels LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.platform_panels', 'tab_id', p_tab_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.platform_panels WHERE tab_id = p_tab_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- research_reports
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.research_create(
-  p_tab_id BIGINT, p_title TEXT, p_kind TEXT DEFAULT '',
-  p_published_on DATE DEFAULT NULL, p_href TEXT DEFAULT NULL,
-  p_cover_media_id BIGINT DEFAULT NULL, p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.research_reports LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.research_reports;
-BEGIN
-  INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
-  VALUES (p_tab_id, btrim(p_title), coalesce(p_kind, ''), p_published_on,
-          nullif(btrim(coalesce(p_href, '')), ''), p_cover_media_id,
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.research_reports WHERE tab_id = p_tab_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.research_get(p_id BIGINT)
-RETURNS cms.research_reports LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.research_reports WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.research_list(p_tab_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.research_reports LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.research_reports
-   WHERE tab_id = p_tab_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.research_update(
-  p_id BIGINT, p_title TEXT, p_kind TEXT DEFAULT '',
-  p_published_on DATE DEFAULT NULL, p_href TEXT DEFAULT NULL,
-  p_cover_media_id BIGINT DEFAULT NULL
-)
-RETURNS cms.research_reports LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.research_reports;
-BEGIN
-  UPDATE cms.research_reports
-     SET title = btrim(p_title), kind = coalesce(p_kind, ''), published_on = p_published_on,
-         href = nullif(btrim(coalesce(p_href, '')), ''), cover_media_id = p_cover_media_id
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Research report % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.research_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.research_reports WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.research_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.research_reports LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.research_reports;
-BEGIN
-  UPDATE cms.research_reports SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Research report % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.research_reorder(p_tab_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.research_reports LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.research_reports', 'tab_id', p_tab_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.research_reports WHERE tab_id = p_tab_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- news_items
---
--- _set_lead is the extra operation here: the partial unique index allows one
--- lead story per section, so promoting a story has to demote the incumbent in
--- the same statement or the index rejects it.
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.news_create(
-  p_section_id BIGINT, p_title TEXT, p_published_label TEXT DEFAULT '',
-  p_href TEXT DEFAULT NULL, p_is_lead BOOLEAN DEFAULT FALSE,
-  p_image_media_id BIGINT DEFAULT NULL, p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.news_items LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.news_items;
-BEGIN
-  IF coalesce(p_is_lead, FALSE) THEN
-    UPDATE cms.news_items SET is_lead = FALSE WHERE section_id = p_section_id AND is_lead;
-  END IF;
-
-  INSERT INTO cms.news_items (section_id, title, published_label, href, is_lead, image_media_id, display_order)
-  VALUES (p_section_id, btrim(p_title), coalesce(p_published_label, ''),
-          nullif(btrim(coalesce(p_href, '')), ''), coalesce(p_is_lead, FALSE), p_image_media_id,
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.news_items WHERE section_id = p_section_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.news_get(p_id BIGINT)
-RETURNS cms.news_items LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.news_items WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.news_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.news_items LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.news_items
-   WHERE section_id = p_section_id AND (NOT p_only_active OR is_active)
-   ORDER BY is_lead DESC, display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.news_update(
-  p_id BIGINT, p_title TEXT, p_published_label TEXT DEFAULT '',
-  p_href TEXT DEFAULT NULL, p_image_media_id BIGINT DEFAULT NULL
-)
-RETURNS cms.news_items LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.news_items;
-BEGIN
-  UPDATE cms.news_items
-     SET title = btrim(p_title), published_label = coalesce(p_published_label, ''),
-         href = nullif(btrim(coalesce(p_href, '')), ''), image_media_id = p_image_media_id
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'News item % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.news_set_lead(p_id BIGINT)
-RETURNS cms.news_items LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_section_id BIGINT;
-  v_row        cms.news_items;
-BEGIN
-  SELECT section_id INTO v_section_id FROM cms.news_items WHERE id = p_id;
-  IF v_section_id IS NULL THEN
-    RAISE EXCEPTION 'News item % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  UPDATE cms.news_items SET is_lead = FALSE WHERE section_id = v_section_id AND is_lead;
-  UPDATE cms.news_items SET is_lead = TRUE  WHERE id = p_id RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.news_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.news_items WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.news_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.news_items LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.news_items;
-BEGIN
-  UPDATE cms.news_items SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'News item % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.news_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.news_items LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.news_items', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.news_items
-                WHERE section_id = p_section_id ORDER BY is_lead DESC, display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- lessons
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.lesson_create(
-  p_tab_id BIGINT, p_title TEXT, p_duration TEXT DEFAULT '',
-  p_published_on DATE DEFAULT NULL, p_href TEXT DEFAULT NULL,
-  p_thumbnail_media_id BIGINT DEFAULT NULL, p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.lessons LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.lessons;
-BEGIN
-  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
-  VALUES (p_tab_id, btrim(p_title), coalesce(p_duration, ''), p_published_on,
-          nullif(btrim(coalesce(p_href, '')), ''), p_thumbnail_media_id,
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.lessons WHERE tab_id = p_tab_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.lesson_get(p_id BIGINT)
-RETURNS cms.lessons LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.lessons WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.lesson_list(p_tab_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.lessons LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.lessons
-   WHERE tab_id = p_tab_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.lesson_update(
-  p_id BIGINT, p_title TEXT, p_duration TEXT DEFAULT '',
-  p_published_on DATE DEFAULT NULL, p_href TEXT DEFAULT NULL,
-  p_thumbnail_media_id BIGINT DEFAULT NULL
-)
-RETURNS cms.lessons LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.lessons;
-BEGIN
-  UPDATE cms.lessons
-     SET title = btrim(p_title), duration = coalesce(p_duration, ''),
-         published_on = p_published_on, href = nullif(btrim(coalesce(p_href, '')), ''),
-         thumbnail_media_id = p_thumbnail_media_id
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Lesson % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.lesson_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.lessons WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.lesson_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.lessons LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.lessons;
-BEGIN
-  UPDATE cms.lessons SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Lesson % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.lesson_reorder(p_tab_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.lessons LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.lessons', 'tab_id', p_tab_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.lessons WHERE tab_id = p_tab_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- testimonials
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.testimonial_create(
-  p_section_id BIGINT, p_quote TEXT, p_author TEXT DEFAULT '', p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.testimonials LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.testimonials;
-BEGIN
-  INSERT INTO cms.testimonials (section_id, quote, author, display_order)
-  VALUES (p_section_id, btrim(p_quote), coalesce(p_author, ''),
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.testimonials WHERE section_id = p_section_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.testimonial_get(p_id BIGINT)
-RETURNS cms.testimonials LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.testimonials WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.testimonial_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.testimonials LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.testimonials
-   WHERE section_id = p_section_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.testimonial_update(p_id BIGINT, p_quote TEXT, p_author TEXT DEFAULT '')
-RETURNS cms.testimonials LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.testimonials;
-BEGIN
-  UPDATE cms.testimonials SET quote = btrim(p_quote), author = coalesce(p_author, '')
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Testimonial % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.testimonial_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.testimonials WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.testimonial_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.testimonials LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.testimonials;
-BEGIN
-  UPDATE cms.testimonials SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Testimonial % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.testimonial_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.testimonials LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.testimonials', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.testimonials
-                WHERE section_id = p_section_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- pricing_plans / pricing_plan_features
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.plan_create(
-  p_section_id BIGINT, p_name TEXT, p_price TEXT DEFAULT '', p_price_note TEXT DEFAULT '',
-  p_accent TEXT DEFAULT 'suvidha', p_cta_label TEXT DEFAULT '', p_cta_href TEXT DEFAULT NULL,
-  p_icon_media_id BIGINT DEFAULT NULL, p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.pricing_plans LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.pricing_plans;
-BEGIN
-  INSERT INTO cms.pricing_plans (section_id, name, price, price_note, accent, cta_label, cta_href, icon_media_id, display_order)
-  VALUES (p_section_id, btrim(p_name), coalesce(p_price, ''), coalesce(p_price_note, ''),
-          coalesce(nullif(btrim(p_accent), ''), 'suvidha'), coalesce(p_cta_label, ''),
-          nullif(btrim(coalesce(p_cta_href, '')), ''), p_icon_media_id,
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.pricing_plans WHERE section_id = p_section_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.plan_get(p_id BIGINT)
-RETURNS cms.pricing_plans LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.pricing_plans WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.plan_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.pricing_plans LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.pricing_plans
-   WHERE section_id = p_section_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.plan_update(
-  p_id BIGINT, p_name TEXT, p_price TEXT DEFAULT '', p_price_note TEXT DEFAULT '',
-  p_accent TEXT DEFAULT 'suvidha', p_cta_label TEXT DEFAULT '', p_cta_href TEXT DEFAULT NULL,
-  p_icon_media_id BIGINT DEFAULT NULL
-)
-RETURNS cms.pricing_plans LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.pricing_plans;
-BEGIN
-  UPDATE cms.pricing_plans
-     SET name = btrim(p_name), price = coalesce(p_price, ''),
-         price_note = coalesce(p_price_note, ''),
-         accent = coalesce(nullif(btrim(p_accent), ''), 'suvidha'),
-         cta_label = coalesce(p_cta_label, ''),
-         cta_href = nullif(btrim(coalesce(p_cta_href, '')), ''),
-         icon_media_id = p_icon_media_id
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Plan % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.plan_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.pricing_plans WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.plan_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.pricing_plans LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.pricing_plans;
-BEGIN
-  UPDATE cms.pricing_plans SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Plan % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.plan_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.pricing_plans LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.pricing_plans', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.pricing_plans
-                WHERE section_id = p_section_id ORDER BY display_order, id;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.plan_feature_create(
-  p_plan_id BIGINT, p_text TEXT, p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.pricing_plan_features LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.pricing_plan_features;
-BEGIN
-  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
-  VALUES (p_plan_id, btrim(p_text),
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.pricing_plan_features WHERE plan_id = p_plan_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.plan_feature_get(p_id BIGINT)
-RETURNS cms.pricing_plan_features LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.pricing_plan_features WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.plan_feature_list(p_plan_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.pricing_plan_features LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.pricing_plan_features
-   WHERE plan_id = p_plan_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.plan_feature_update(p_id BIGINT, p_text TEXT)
-RETURNS cms.pricing_plan_features LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.pricing_plan_features;
-BEGIN
-  UPDATE cms.pricing_plan_features SET text = btrim(p_text) WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Plan feature % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.plan_feature_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.pricing_plan_features WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.plan_feature_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.pricing_plan_features LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.pricing_plan_features;
-BEGIN
-  UPDATE cms.pricing_plan_features SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Plan feature % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.plan_feature_reorder(p_plan_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.pricing_plan_features LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.pricing_plan_features', 'plan_id', p_plan_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.pricing_plan_features
-                WHERE plan_id = p_plan_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- faq_items
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.faq_create(
-  p_section_id BIGINT, p_question TEXT, p_answer TEXT DEFAULT '', p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.faq_items LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.faq_items;
-BEGIN
-  INSERT INTO cms.faq_items (section_id, question, answer, display_order)
-  VALUES (p_section_id, btrim(p_question), coalesce(p_answer, ''),
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.faq_items WHERE section_id = p_section_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.faq_get(p_id BIGINT)
-RETURNS cms.faq_items LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.faq_items WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.faq_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.faq_items LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.faq_items
-   WHERE section_id = p_section_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.faq_update(p_id BIGINT, p_question TEXT, p_answer TEXT DEFAULT '')
-RETURNS cms.faq_items LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.faq_items;
-BEGIN
-  UPDATE cms.faq_items SET question = btrim(p_question), answer = coalesce(p_answer, '')
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'FAQ % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.faq_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.faq_items WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.faq_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.faq_items LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.faq_items;
-BEGIN
-  UPDATE cms.faq_items SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'FAQ % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.faq_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.faq_items LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.faq_items', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.faq_items
-                WHERE section_id = p_section_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- promo_banners
---
--- _list_live is the extra operation: the public payload needs the scheduling
--- rule applied, and that rule belongs in one place rather than in whichever
--- query happens to read the table.
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.banner_create(
-  p_section_id BIGINT, p_title TEXT, p_description TEXT DEFAULT '',
-  p_cta_label TEXT DEFAULT '', p_cta_href TEXT DEFAULT NULL,
-  p_image_media_id BIGINT DEFAULT NULL, p_image_mobile_media_id BIGINT DEFAULT NULL,
-  p_starts_at TIMESTAMPTZ DEFAULT NULL, p_ends_at TIMESTAMPTZ DEFAULT NULL,
-  p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.promo_banners LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.promo_banners;
-BEGIN
-  INSERT INTO cms.promo_banners (
-    section_id, title, description, cta_label, cta_href,
-    image_media_id, image_mobile_media_id, starts_at, ends_at, display_order
-  )
-  VALUES (p_section_id, btrim(p_title), coalesce(p_description, ''),
-          coalesce(p_cta_label, ''), nullif(btrim(coalesce(p_cta_href, '')), ''),
-          p_image_media_id, p_image_mobile_media_id, p_starts_at, p_ends_at,
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.promo_banners WHERE section_id = p_section_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.banner_get(p_id BIGINT)
-RETURNS cms.promo_banners LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.promo_banners WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.banner_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.promo_banners LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.promo_banners
-   WHERE section_id = p_section_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-/** Active AND inside its window, best first. The public payload's only read. */
-CREATE OR REPLACE FUNCTION cms.banner_list_live(p_section_id BIGINT)
-RETURNS SETOF cms.promo_banners LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.promo_banners
-   WHERE section_id = p_section_id
-     AND is_active
-     AND (starts_at IS NULL OR starts_at <= now())
-     AND (ends_at   IS NULL OR ends_at   >  now())
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.banner_update(
-  p_id BIGINT, p_title TEXT, p_description TEXT DEFAULT '',
-  p_cta_label TEXT DEFAULT '', p_cta_href TEXT DEFAULT NULL,
-  p_image_media_id BIGINT DEFAULT NULL, p_image_mobile_media_id BIGINT DEFAULT NULL,
-  p_starts_at TIMESTAMPTZ DEFAULT NULL, p_ends_at TIMESTAMPTZ DEFAULT NULL
-)
-RETURNS cms.promo_banners LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.promo_banners;
-BEGIN
-  UPDATE cms.promo_banners
-     SET title = btrim(p_title), description = coalesce(p_description, ''),
-         cta_label = coalesce(p_cta_label, ''),
-         cta_href = nullif(btrim(coalesce(p_cta_href, '')), ''),
-         image_media_id = p_image_media_id,
-         image_mobile_media_id = p_image_mobile_media_id,
-         starts_at = p_starts_at, ends_at = p_ends_at
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Banner % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.banner_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.promo_banners WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.banner_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.promo_banners LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.promo_banners;
-BEGIN
-  UPDATE cms.promo_banners SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Banner % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.banner_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.promo_banners LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.promo_banners', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.promo_banners
-                WHERE section_id = p_section_id ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- sticky_nudge — singleton per section, like section_blocks
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.sticky_nudge_get(p_page_slug TEXT, p_section_key TEXT DEFAULT 'sticky-nudge')
-RETURNS cms.sticky_nudge LANGUAGE sql STABLE
-AS $$
-  SELECT n.* FROM cms.sticky_nudge n
-   WHERE n.section_id = cms.section_id_for(p_page_slug, p_section_key);
-$$;
-
-CREATE OR REPLACE FUNCTION cms.sticky_nudge_update(
-  p_page_slug TEXT, p_title TEXT DEFAULT '', p_mobile_placeholder TEXT DEFAULT '',
-  p_name_placeholder TEXT DEFAULT '', p_cta_label TEXT DEFAULT '',
-  p_cta_href TEXT DEFAULT NULL, p_section_key TEXT DEFAULT 'sticky-nudge'
-)
-RETURNS cms.sticky_nudge LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_section_id BIGINT;
-  v_row        cms.sticky_nudge;
-BEGIN
-  v_section_id := cms.section_id_for(p_page_slug, p_section_key);
-  IF v_section_id IS NULL THEN
-    RAISE EXCEPTION 'Section %/% not found', p_page_slug, p_section_key
-      USING ERRCODE = 'no_data_found';
-  END IF;
-
-  INSERT INTO cms.sticky_nudge (section_id, title, mobile_placeholder, name_placeholder, cta_label, cta_href)
-  VALUES (v_section_id, coalesce(p_title, ''), coalesce(p_mobile_placeholder, ''),
-          coalesce(p_name_placeholder, ''), coalesce(p_cta_label, ''),
-          nullif(btrim(coalesce(p_cta_href, '')), ''))
-  ON CONFLICT (section_id) DO UPDATE SET
-    title              = EXCLUDED.title,
-    mobile_placeholder = EXCLUDED.mobile_placeholder,
-    name_placeholder   = EXCLUDED.name_placeholder,
-    cta_label          = EXCLUDED.cta_label,
-    cta_href           = EXCLUDED.cta_href
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
--- ===========================================================================
--- legal_content — site level, keyed by content_key
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.legal_create(
-  p_content_key TEXT, p_name TEXT, p_body TEXT DEFAULT '', p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.legal_content LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.legal_content;
-BEGIN
-  INSERT INTO cms.legal_content (content_key, name, body, display_order)
-  VALUES (btrim(p_content_key), btrim(p_name), coalesce(p_body, ''),
-          coalesce(p_display_order, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.legal_content)))
-  ON CONFLICT (content_key) DO UPDATE
-     SET name = EXCLUDED.name, body = EXCLUDED.body, display_order = EXCLUDED.display_order
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.legal_get(p_id BIGINT)
-RETURNS cms.legal_content LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.legal_content WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.legal_list(p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.legal_content LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.legal_content
-   WHERE (NOT p_only_active OR is_active) ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.legal_update(p_id BIGINT, p_name TEXT, p_body TEXT DEFAULT '')
-RETURNS cms.legal_content LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.legal_content;
-BEGIN
-  UPDATE cms.legal_content SET name = btrim(p_name), body = coalesce(p_body, '')
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Legal block % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.legal_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.legal_content WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.legal_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.legal_content LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.legal_content;
-BEGIN
-  UPDATE cms.legal_content SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Legal block % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.legal_reorder(p_ids BIGINT[])
-RETURNS SETOF cms.legal_content LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows_global('cms.legal_content', p_ids);
-  RETURN QUERY SELECT * FROM cms.legal_content ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- stock_index_letters
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.stock_letter_create(
-  p_letter TEXT, p_href TEXT DEFAULT '', p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.stock_index_letters LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.stock_index_letters;
-BEGIN
-  INSERT INTO cms.stock_index_letters (letter, href, display_order)
-  VALUES (btrim(p_letter), coalesce(p_href, ''),
-          coalesce(p_display_order, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
-  ON CONFLICT (letter) DO UPDATE
-     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stock_letter_get(p_id BIGINT)
-RETURNS cms.stock_index_letters LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.stock_index_letters WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.stock_letter_list(p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.stock_index_letters LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.stock_index_letters
-   WHERE (NOT p_only_active OR is_active) ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stock_letter_update(p_id BIGINT, p_letter TEXT, p_href TEXT DEFAULT '')
-RETURNS cms.stock_index_letters LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.stock_index_letters;
-BEGIN
-  UPDATE cms.stock_index_letters SET letter = btrim(p_letter), href = coalesce(p_href, '')
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Stock letter % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stock_letter_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.stock_index_letters WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.stock_letter_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.stock_index_letters LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.stock_index_letters;
-BEGIN
-  UPDATE cms.stock_index_letters SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Stock letter % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stock_letter_reorder(p_ids BIGINT[])
-RETURNS SETOF cms.stock_index_letters LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows_global('cms.stock_index_letters', p_ids);
-  RETURN QUERY SELECT * FROM cms.stock_index_letters ORDER BY display_order, id;
-END;
-$$;
-
--- ===========================================================================
--- stock_links
--- ===========================================================================
-
-CREATE OR REPLACE FUNCTION cms.stock_link_create(
-  p_label TEXT, p_href TEXT DEFAULT '', p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.stock_links LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.stock_links;
-BEGIN
-  INSERT INTO cms.stock_links (label, href, display_order)
-  VALUES (btrim(p_label), coalesce(p_href, ''),
-          coalesce(p_display_order, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stock_link_get(p_id BIGINT)
-RETURNS cms.stock_links LANGUAGE sql STABLE
-AS $$ SELECT * FROM cms.stock_links WHERE id = p_id; $$;
-
-CREATE OR REPLACE FUNCTION cms.stock_link_list(p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.stock_links LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.stock_links
-   WHERE (NOT p_only_active OR is_active) ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stock_link_update(p_id BIGINT, p_label TEXT, p_href TEXT DEFAULT '')
-RETURNS cms.stock_links LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.stock_links;
-BEGIN
-  UPDATE cms.stock_links SET label = btrim(p_label), href = coalesce(p_href, '')
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Stock link % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stock_link_delete(p_id BIGINT)
-RETURNS BOOLEAN LANGUAGE plpgsql
-AS $$ BEGIN DELETE FROM cms.stock_links WHERE id = p_id; RETURN FOUND; END; $$;
-
-CREATE OR REPLACE FUNCTION cms.stock_link_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.stock_links LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.stock_links;
-BEGIN
-  UPDATE cms.stock_links SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Stock link % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.stock_link_reorder(p_ids BIGINT[])
-RETURNS SETOF cms.stock_links LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows_global('cms.stock_links', p_ids);
-  RETURN QUERY SELECT * FROM cms.stock_links ORDER BY display_order, id;
-END;
-$$;
-
 INSERT INTO cms.schema_migrations (filename) VALUES ('005_home_functions_2.sql');
 
 
 -- ==========================================================================
 -- MIGRATION 006_hero_gaps.sql
 -- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
 -- ============================================================================
 -- 006_hero_gaps.sql — the four hero operations 002 left out.
 --
@@ -4689,97 +1208,16 @@ INSERT INTO cms.schema_migrations (filename) VALUES ('005_home_functions_2.sql')
 
 SET search_path = cms, public;
 
--- hero rotating lines --------------------------------------------------------
-
-CREATE OR REPLACE FUNCTION cms.hero_line_get(p_id BIGINT)
-RETURNS cms.hero_rotating_lines
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.hero_rotating_lines WHERE id = p_id;
-$$;
-
--- hero KPIs ------------------------------------------------------------------
-
--- hero_kpi_list returns a projection that joins the icon URL, so _get matches
--- it rather than the bare table: a screen that edits a row it listed should
--- not have to ask for the media row separately to show the current icon.
-CREATE OR REPLACE FUNCTION cms.hero_kpi_get(p_id BIGINT)
-RETURNS TABLE (
-  id            BIGINT,
-  kpi_key       TEXT,
-  kind          TEXT,
-  value         TEXT,
-  label         TEXT,
-  icon_media_id BIGINT,
-  icon_url      TEXT,
-  display_order INTEGER,
-  is_active     BOOLEAN
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT k.id, k.kpi_key, k.kind, k.value, k.label, k.icon_media_id, m.url,
-         k.display_order, k.is_active
-    FROM cms.hero_kpis k
-    LEFT JOIN cms.media_assets m ON m.id = k.icon_media_id
-   WHERE k.id = p_id;
-$$;
-
--- kpi_key and kind are creation-time decisions: the key is the stable handle
--- the public payload keys tiles by, and the kind selects the ornament the
--- component draws. hero_kpi_update deliberately edits neither, so both are
--- taken here.
-CREATE OR REPLACE FUNCTION cms.hero_kpi_create(
-  p_hero_id       BIGINT,
-  p_kpi_key       TEXT,
-  p_kind          TEXT,
-  p_value         TEXT,
-  p_label         TEXT,
-  p_icon_media_id BIGINT DEFAULT NULL
-)
-RETURNS cms.hero_kpis
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_order INTEGER;
-  v_row   cms.hero_kpis;
-BEGIN
-  SELECT coalesce(max(display_order), 0) + 1 INTO v_order
-    FROM cms.hero_kpis WHERE hero_id = p_hero_id;
-
-  INSERT INTO cms.hero_kpis (hero_id, kpi_key, kind, value, label, icon_media_id, display_order)
-  VALUES (
-    p_hero_id,
-    btrim(lower(p_kpi_key)),
-    coalesce(nullif(btrim(p_kind), ''), 'value'),
-    nullif(btrim(coalesce(p_value, '')), ''),
-    btrim(p_label),
-    p_icon_media_id,
-    v_order
-  )
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.hero_kpi_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  DELETE FROM cms.hero_kpis WHERE id = p_id;
-  RETURN FOUND;
-END;
-$$;
-
 INSERT INTO cms.schema_migrations (filename) VALUES ('006_hero_gaps.sql');
 
 
 -- ==========================================================================
 -- MIGRATION 007_public_payload.sql
 -- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
 -- ============================================================================
 -- 007_public_payload.sql — the whole home page as one JSONB document.
 --
@@ -4804,13 +1242,734 @@ INSERT INTO cms.schema_migrations (filename) VALUES ('006_hero_gaps.sql');
 
 SET search_path = cms, public;
 
--- ---------------------------------------------------------------------------
--- media_json — one image, resolved
+INSERT INTO cms.schema_migrations (filename) VALUES ('007_public_payload.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 008_overview.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 008_overview.sql — the dashboard's landing figures.
 --
--- Returns NULL (not an empty object) when the column is null or the asset has
--- been deactivated, so a component can test the slot with a single falsy check
--- rather than probing for a url inside an object that is always present.
+-- The Overview screen wants a handful of counts. It could ask for each list
+-- and measure its length, but that ships every row of every table across the
+-- wire to produce fifteen integers. One function, one round trip.
+--
+-- Counts are of rows an editor can act on, so inactive rows are included:
+-- "12 FAQs, 2 switched off" is the useful reading, and hiding the disabled
+-- ones would make the number disagree with the screen that lists them.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('008_overview.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 009_media_usage.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 009_media_usage.sql — make "is this image in use?" mean all of the schema.
+--
+-- cms.media_delete in 002 refuses to delete an asset that is referenced, and
+-- checked the five tables that existed then. 003 added eighteen more that
+-- point at media_assets. Left as it was, deleting a bento card's artwork
+-- would succeed and silently null the card's reference, while deleting the
+-- hero's mockup would be refused — the same action with two different
+-- outcomes depending on which fold happened to use the file.
+--
+-- cms.media_usage also gives the dashboard something honest to show: not just
+-- "in use" but where, so an editor can go and change those rows first.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('009_media_usage.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 010_username_login.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 010_username_login.sql — sign in with a numeric username, not an email.
+--
+-- 001 made the email address the login identity and constrained it to look
+-- like an email. The dashboard is for SBI Securities staff, who are
+-- identified by a numeric staff code, so the identity moves to `username`:
+-- digits only, unique, and the thing the sign-in form asks for.
+--
+-- The email column stays, because an administrator still has a contact
+-- address and the media library records who uploaded what — but it is now
+-- optional, and it is no longer how anyone signs in.
+--
+-- Two functions are dropped rather than replaced: CREATE OR REPLACE cannot
+-- rename an input parameter or change a return type, and both change here.
+-- ============================================================================
+
+SET search_path = cms, public;
+
 -- ---------------------------------------------------------------------------
+-- schema
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE cms.admin_users
+  ADD COLUMN IF NOT EXISTS username TEXT;
+
+-- Digits only, and long enough to be a staff code rather than a typo.
+ALTER TABLE cms.admin_users
+  DROP CONSTRAINT IF EXISTS admin_users_username_check;
+
+ALTER TABLE cms.admin_users
+  ADD CONSTRAINT admin_users_username_check
+  CHECK (username IS NULL OR username ~ '^[0-9]{4,20}$');
+
+-- A plain unique index, not a partial one: PostgreSQL already treats NULLs as
+-- distinct, so accounts without a username coexist, and ON CONFLICT (username)
+-- can infer this index without having to repeat a predicate.
+CREATE UNIQUE INDEX IF NOT EXISTS admin_users_username_key
+  ON cms.admin_users (username);
+
+-- An account created before this migration has no username and therefore
+-- cannot sign in. That is deliberate: inventing one from the email address
+-- would silently hand somebody a credential nobody chose.
+ALTER TABLE cms.admin_users ALTER COLUMN email DROP NOT NULL;
+
+ALTER TABLE cms.admin_users
+  DROP CONSTRAINT IF EXISTS admin_users_email_check;
+
+ALTER TABLE cms.admin_users
+  ADD CONSTRAINT admin_users_email_check
+  CHECK (email IS NULL OR email ~ '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$');
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('010_username_login.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 011_payload_merge_fix.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 011_payload_merge_fix.sql — one pair of brackets.
+--
+-- 007 built each section like this:
+--
+--   v_sections := v_sections || jsonb_build_object(...) || cms.section_items_json(...);
+--
+-- `||` is left-associative, so that reads as
+--
+--   (v_sections || shell) || items
+--
+-- and `jsonb_array || jsonb_object` APPENDS the object as a new element. The
+-- shell went in as one entry and the fold's own rows went in as a second,
+-- so the home page came back with thirty sections instead of fifteen: every
+-- odd entry a shell with no content, every even one content with no key.
+--
+-- The intent was to merge the two objects and append the result once. Object
+-- against object is a merge; array against object is an append. The fix is to
+-- make the merge happen first.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('011_payload_merge_fix.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 012_session_create_search_path.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 012_session_create_search_path.sql — qualify one call.
+--
+-- cms.session_create called `try_cast_inet(p_ip_address)` with no schema. That
+-- resolved fine while 002 was being applied, because the migration file opens
+-- with `SET search_path = cms, public` — but that is a setting on the session
+-- doing the applying, not on the function. At runtime the application connects
+-- with the default search_path (`"$user", public`), cms is not on it, and the
+-- call fails with 42883 undefined_function.
+--
+-- It only ever surfaced on a successful sign-in: every failing login returns
+-- before a session is created, so the first person to type the right password
+-- was always going to be the one to find it.
+--
+-- Every other cross-function call in the schema is already qualified — this
+-- was the only one — so the fix is to make this one match, rather than to
+-- pin a search_path the rest of the schema does not rely on.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('012_session_create_search_path.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 013_public_site_payload.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 013_public_site_payload.sql — the chrome, on its own.
+--
+-- The header and footer render on every marketing route, not just the home
+-- page. They are already inside cms.public_page_payload because that document
+-- carries `settings`, `menus` and `footer` alongside the page's sections —
+-- but a /blogs page asking for the home page's payload just to find out what
+-- the wordmark says would be reading the wrong thing and would couple two
+-- unrelated caches together.
+--
+-- So the chrome gets its own call. The two share every helper, so there is no
+-- second definition of what a menu or a media reference looks like: only a
+-- second door into the same functions.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('013_public_site_payload.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 014_nav_tree.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 014_nav_tree.sql — make the navigation tree editable, not just storable.
+--
+-- navigation_items has always had parent_id, and cms.nav_children recurses, so
+-- a nested menu already renders — the seeded footer is two levels deep. What
+-- was missing was the ability to *change* the shape:
+--
+--   1. cms.nav_item_update takes label, href, icon and new-tab. It cannot
+--      re-parent, so an item could be born under a parent but never moved
+--      under one afterwards.
+--
+--   2. cms.nav_item_reorder renumbered every row in the menu from 1..n,
+--      ignoring depth — while nav_item_create numbers within a parent. With
+--      two levels the two disagreed and siblings interleaved.
+--
+-- Re-parenting is a new function rather than a parameter on nav_item_update,
+-- because NULL is a meaningful parent_id — it means "top level" — so an
+-- optional argument could not tell "leave it where it is" from "move it to
+-- the top". A separate verb has no such ambiguity.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('014_nav_tree.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 015_footer_headings.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 015_footer_headings.sql — the footer's two hardcoded headings.
+--
+-- Everything else the footer renders is already editable: the address, phone
+-- and e-mail are in site_settings; the link columns are navigation_menus; the
+-- index letters, keyword chips and legal blocks have had their own tables
+-- since 003. Two strings were still literals in Footer.tsx — "Connect with
+-- us" over the social icons and "Stocks" over the A-Z — so those two were the
+-- only things on the fold an editor could not change.
+--
+-- They go in site_settings rather than a new table, following the precedent
+-- search_placeholder already set: a handful of site-wide interface strings,
+-- one row, one screen. A table per string would be worse.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+ALTER TABLE cms.site_settings
+  ADD COLUMN IF NOT EXISTS connect_label TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE cms.site_settings
+  ADD COLUMN IF NOT EXISTS stocks_heading TEXT NOT NULL DEFAULT '';
+
+-- Seed the values the footer renders today, so applying this migration on its
+-- own changes nothing on the page.
+UPDATE cms.site_settings
+   SET connect_label  = coalesce(nullif(connect_label, ''),  'Connect with us'),
+       stocks_heading = coalesce(nullif(stocks_heading, ''), 'Stocks')
+ WHERE id;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('015_footer_headings.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 016_api_routine_boundary.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 016_api_routine_boundary.sql — the stored routines become the only door.
+--
+-- The Go service (cms-backend) reaches the database through a dedicated role,
+-- sbi_cms_api, that can EXECUTE routines and do nothing else: no SELECT, no
+-- INSERT, no UPDATE, no DELETE on any table. For that to work, the routines
+-- have to run with their owner's rights rather than the caller's, so every
+-- routine in the cms schema is made SECURITY DEFINER.
+--
+-- Two things make SECURITY DEFINER safe here rather than a privilege hole:
+--
+--   * search_path is pinned on each routine. A definer routine that inherits
+--     the caller's search_path can be made to resolve a name to an object the
+--     caller planted; pinning it removes that.
+--   * EXECUTE is revoked from PUBLIC and granted by name. A new routine is
+--     therefore unreachable until someone decides it should be reachable.
+--
+-- The role itself is created by db/setup.sql (it needs CREATEROLE, which the
+-- application owner deliberately lacks). If the role does not exist yet, the
+-- grants at the end are skipped with a NOTICE and db/grant-api-role.sql applies
+-- them once it does.
+--
+-- Idempotent: ALTER and REVOKE can be repeated, and nothing here drops data.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('016_api_routine_boundary.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 017_content_tables.sql
+-- ==========================================================================
+-- ============================================================================
+-- 017_content_tables.sql — generic content for the inner pages.
+--
+-- The home folds each have their own tables because their shapes differ and
+-- were designed one at a time. About, Leadership and Sector are ~20 more
+-- entities; giving each a table and seven routines would be ~140 functions
+-- that differ only in column names. Two tables carry them instead:
+--
+--   content_blocks  one JSON object per section — the section's own fields
+--                   (title, labels, button text …)
+--   content_items   rows of a named collection inside a section — the list
+--                   entries (a value card, an award, a leader …)
+--
+-- Fields live in `data`. That does NOT make them unvalidated: the field list,
+-- kinds, limits and required flags for every section are in the registry the
+-- Go API validates against, so nothing reaches `data` that a screen could not
+-- have produced. The database still enforces what it can — `data` is a JSON
+-- object, bounded in size, and the parent section exists.
+--
+-- Media is referenced by id under a key ending `_media` (e.g. `photo_media`).
+-- The public payload swaps those ids for {url, alt, width, height}, and
+-- cms.media_usage reports them, so an image used here cannot be deleted from
+-- the library out from under a page.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+CREATE TABLE IF NOT EXISTS cms.content_blocks (
+  id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  section_id BIGINT NOT NULL UNIQUE REFERENCES cms.page_sections (id) ON DELETE CASCADE,
+  data       JSONB  NOT NULL DEFAULT '{}'::jsonb
+             CONSTRAINT content_blocks_data_object CHECK (jsonb_typeof(data) = 'object'),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+DROP TRIGGER IF EXISTS content_blocks_touch ON cms.content_blocks;
+CREATE TRIGGER content_blocks_touch BEFORE UPDATE ON cms.content_blocks
+  FOR EACH ROW EXECUTE FUNCTION cms.touch_updated_at();
+
+CREATE TABLE IF NOT EXISTS cms.content_items (
+  id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  section_id    BIGINT NOT NULL REFERENCES cms.page_sections (id) ON DELETE CASCADE,
+  /* The registry's collection key: 'values', 'awards', 'leaders' … */
+  collection    TEXT   NOT NULL CONSTRAINT content_items_collection_shape CHECK (collection ~ '^[a-z][a-z0-9-]*$'),
+  /* A stable handle the site can look a row up by (a slug, 'board', 'nse') —
+     reordering must never change what an editor's row means. Optional. */
+  item_key      TEXT   CONSTRAINT content_items_key_shape CHECK (item_key IS NULL OR item_key ~ '^[a-z0-9][a-z0-9-]*$'),
+  data          JSONB  NOT NULL DEFAULT '{}'::jsonb
+                CONSTRAINT content_items_data_object CHECK (jsonb_typeof(data) = 'object'),
+  display_order INTEGER NOT NULL DEFAULT 0,
+  is_active     BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS content_items_section_collection_order_idx
+  ON cms.content_items (section_id, collection, display_order);
+
+/* A key identifies a row inside its collection. NULL keys are not compared. */
+CREATE UNIQUE INDEX IF NOT EXISTS content_items_key_unique
+  ON cms.content_items (section_id, collection, item_key)
+  WHERE item_key IS NOT NULL;
+
+DROP TRIGGER IF EXISTS content_items_touch ON cms.content_items;
+CREATE TRIGGER content_items_touch BEFORE UPDATE ON cms.content_items
+  FOR EACH ROW EXECUTE FUNCTION cms.touch_updated_at();
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('017_content_tables.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 018_content_functions.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 018_content_functions.sql — the only door to content_blocks / content_items.
+--
+-- Same boundary as every other routine: SECURITY DEFINER with a pinned
+-- search_path (016 does not reach routines created after it, so each one says
+-- so itself), no dynamic SQL built from input, and sizes bounded.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('018_content_functions.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 019_content_payload.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 019_content_payload.sql — content_blocks/content_items in the public payload.
+--
+-- section_items_json (007) is a branch per home fold, keyed by section key. It
+-- is not rewritten here: it is renamed, and a thin wrapper of the same name
+-- calls it and adds a `content` member for any section that has content rows.
+-- Home folds have none, so their payload is byte-for-byte what it was; a
+-- shared fold (faq, app-promo, sticky-nudge, research) placed on an inner page
+-- is served by the legacy branch, because its rows are in the old tables.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('019_content_payload.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 020_seo_files.sql
+-- ==========================================================================
+-- ============================================================================
+-- 020_seo_files.sql — uploaded XML files for search engines.
+--
+-- sitemap.xml, and any other .xml an editor needs to publish (a sitemap index,
+-- an image or news sitemap, a feed). The file is stored as text: it is
+-- validated as well-formed XML by cms-backend before it reaches here, and the
+-- public site serves it back byte for byte.
+--
+-- Same boundary as the rest of the schema: cms-backend reaches this table only
+-- through the four routines below (SECURITY DEFINER, search_path pinned,
+-- EXECUTE granted to sbi_cms_api by name).
+-- ============================================================================
+
+SET search_path = cms, public;
+
+CREATE TABLE IF NOT EXISTS cms.seo_files (
+  id          BIGSERIAL PRIMARY KEY,
+  file_name   TEXT        NOT NULL UNIQUE,
+  content     TEXT        NOT NULL,
+  size_bytes  INTEGER     NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT seo_files_name_chk CHECK (file_name ~ '^[a-z0-9][a-z0-9._-]{0,98}\.xml$')
+);
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('020_seo_files.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 021_brd_sprint1.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 021_brd_sprint1.sql — Sprint 1 BRD: what the CMS stores and enforces.
+--
+--   Explore our world      4 cards on the page, never fewer
+--   Fund It / Purpose      "open link in a new window"
+--   Analysis you can trust report date set automatically
+--   Daily Market Digest    list order is the ranking; first story is the large card
+--   Stop Scrolling         one shared copy (the home page's) on every page
+--
+-- New function parameters are appended with defaults, because the seeds call
+-- these routines positionally.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+-- --------------------------------------------------------------------------
+-- Open link in a new window
+-- --------------------------------------------------------------------------
+ALTER TABLE cms.purpose_cards  ADD COLUMN IF NOT EXISTS cta_new_tab BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE cms.offering_cards ADD COLUMN IF NOT EXISTS cta_new_tab BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- --------------------------------------------------------------------------
+-- News: order is the ranking. Move any current lead to the top first, so the
+-- large card does not change when the sort stops looking at is_lead.
+-- --------------------------------------------------------------------------
+UPDATE cms.news_items AS n
+   SET display_order = (SELECT min(m.display_order) - 1
+                          FROM cms.news_items m WHERE m.section_id = n.section_id)
+ WHERE n.is_lead
+   AND EXISTS (SELECT 1 FROM cms.news_items m
+                WHERE m.section_id = n.section_id
+                  AND (m.display_order, m.id) < (n.display_order, n.id));
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('021_brd_sprint1.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 022_seo_file_limit.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 022_seo_file_limit.sql — at most 3 uploaded XML files, for now.
+--
+-- Enforced here rather than in the dashboard, so it also holds for a direct API
+-- call and for two editors uploading at once. Replacing a file that exists is
+-- not a new file and is always allowed. Nothing already stored is removed.
+--
+-- To change the limit, change it here and MAX_FILES in SeoFilesScreen.tsx.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('022_seo_file_limit.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 023_sector_sprint2.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 023_sector_sprint2.sql — the Sector Snapshot page is Sprint 2.
+--
+-- The page is hidden from the CMS: no public payload, no section list, not in
+-- the Overview counts. Anything already stored is kept.
+--
+-- A rule in the routines, not pages.is_active = FALSE: on a new machine the
+-- seeds run after the migrations, so a flag set here could not cover rows that
+-- do not exist yet.
+--
+-- To bring it back in Sprint 2: add a migration that makes cms.page_in_cms()
+-- return TRUE, then uncomment SECTOR in pages.ts, the Sector block in
+-- scripts/generate-pages-seed.mjs, db/seeds/006_sector.sql and the 'sector'
+-- entry in db/seeds/007_inner_shared.sql, and run
+-- `node scripts/sync-registry.mjs` and `npm run db:seed` as needed.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('023_sector_sprint2.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 024_hide_pricing_sticky.sql
+-- ==========================================================================
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
+-- ============================================================================
+-- 024_hide_pricing_sticky.sql — Pricing and Sticky Nudge leave the CMS.
+--
+-- Neither is in the Sprint 1 BRD: the plans will come from the Brokerage Plans
+-- CMS in a later sprint, and the sticky nudge has no CMS requirement. Their
+-- rows and tables stay untouched; section_in_cms() just stops listing them, so
+-- the dashboard, the overview counts and the public payload skip them, the
+-- same way market-pulse and ipos are skipped.
+--
+-- To bring one back: remove its key from the list below and uncomment its
+-- entry in src/server/cms/registry.ts and cms-backend's registry.json.
+-- ============================================================================
+
+SET search_path = cms, public;
+
+INSERT INTO cms.schema_migrations (filename) VALUES ('024_hide_pricing_sticky.sql');
+
+
+-- ==========================================================================
+-- MIGRATION 025_public_payload_functions.sql
+-- ==========================================================================
+-- ============================================================================
+-- 025_public_payload_functions.sql: the only stored routines left.
+--
+-- Everything else (CRUD, auth, reorder, ...) is plain SQL in the backend. The
+-- public JSON documents (/api/public/pages/:slug and /api/public/site) are still
+-- assembled by these functions, because they are layered helpers that read many
+-- tables. They are the final definitions as of migration 024, collected here.
+-- CREATE OR REPLACE makes this safe to apply on a database that already has them.
+-- ============================================================================
+
+SET search_path = cms, public;
+SET check_function_bodies = off;
+
+
+CREATE OR REPLACE FUNCTION cms.public_page_payload(p_page_slug TEXT)
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT CASE
+           WHEN full_page.doc IS NULL THEN NULL
+           ELSE jsonb_set(full_page.doc, '{sections}', coalesce((
+                  SELECT jsonb_agg(e.section ORDER BY e.position)
+                    FROM jsonb_array_elements(full_page.doc -> 'sections')
+                         WITH ORDINALITY AS e(section, position)
+                   WHERE cms.section_in_cms(e.section ->> 'key')
+                ), '[]'::jsonb))
+         END
+    FROM (SELECT CASE WHEN cms.page_in_cms(p_page_slug)
+                      THEN cms.public_page_payload_all(p_page_slug)
+                 END AS doc) AS full_page;
+$$;
+
+CREATE OR REPLACE FUNCTION cms.public_site_payload()
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT jsonb_build_object(
+           'settings', cms.site_settings_json(),
+           'menus',    cms.nav_menus_json(),
+           'footer',   cms.footer_json()
+         );
+$$;
+
+CREATE OR REPLACE FUNCTION cms.content_json(p_section_id BIGINT)
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+SECURITY DEFINER SET search_path = cms, public
+AS $$
+  SELECT jsonb_build_object(
+           'block', coalesce((
+             SELECT cms.resolve_media(b.data) FROM cms.content_blocks b WHERE b.section_id = p_section_id
+           ), '{}'::jsonb),
+           'collections', coalesce((
+             SELECT jsonb_object_agg(c.collection, c.rows)
+               FROM (
+                 SELECT i.collection,
+                        jsonb_agg(
+                          jsonb_build_object('id', i.id, 'key', i.item_key) || cms.resolve_media(i.data)
+                          ORDER BY i.display_order, i.id
+                        ) AS rows
+                   FROM cms.content_items i
+                  WHERE i.section_id = p_section_id AND i.is_active
+                  GROUP BY i.collection
+               ) AS c
+           ), '{}'::jsonb)
+         );
+$$;
+
+CREATE OR REPLACE FUNCTION cms.footer_json()
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT jsonb_build_object(
+           'legal', coalesce((
+             SELECT jsonb_object_agg(l.content_key, l.body)
+               FROM cms.legal_content l WHERE l.is_active
+           ), '{}'::jsonb),
+           'stockLetters', coalesce((
+             SELECT jsonb_agg(jsonb_build_object('letter', s.letter, 'href', s.href)
+                              ORDER BY s.display_order, s.id)
+               FROM cms.stock_index_letters s WHERE s.is_active
+           ), '[]'::jsonb),
+           'stockLinks', coalesce((
+             SELECT jsonb_agg(jsonb_build_object('label', s.label, 'href', s.href)
+                              ORDER BY s.display_order, s.id)
+               FROM cms.stock_links s WHERE s.is_active
+           ), '[]'::jsonb)
+         );
+$$;
+
+CREATE OR REPLACE FUNCTION cms.hero_json(p_section_id BIGINT)
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT jsonb_build_object(
+           'titleLead',      h.title_lead,
+           'subtext',        jsonb_build_array(h.subtext_line_1, h.subtext_line_2),
+           'watermarkLeft',  h.watermark_left,
+           'watermarkRight', h.watermark_right,
+           'mockup',         cms.media_json(h.mockup_media_id),
+           'form', jsonb_build_object(
+             'nameLabel',             h.form_name_label,
+             'namePlaceholder',       h.form_name_placeholder,
+             'mobileLabel',           h.form_mobile_label,
+             'mobilePlaceholder',     h.form_mobile_placeholder,
+             'mobileHelp',            h.form_mobile_help,
+             'consentLabel',          h.form_consent_label,
+             'submitLabel',           h.form_submit_label
+           ),
+           'formMobile', jsonb_build_object(
+             'nameLabel',         h.form_name_label_mobile,
+             'namePlaceholder',   h.form_name_placeholder_mobile,
+             'mobileLabel',       h.form_mobile_label_mobile,
+             'mobilePlaceholder', h.form_mobile_placeholder_mobile
+           ),
+           'lines', coalesce((
+             SELECT jsonb_agg(jsonb_build_array(l.line_1, l.line_2)
+                              ORDER BY l.display_order, l.id)
+               FROM cms.hero_rotating_lines l
+              WHERE l.hero_id = h.id AND l.is_active
+           ), '[]'::jsonb),
+           'kpis', coalesce((
+             SELECT jsonb_agg(jsonb_build_object(
+                      'id',    k.id,
+                      'key',   k.kpi_key,
+                      'kind',  k.kind,
+                      'value', k.value,
+                      'label', k.label,
+                      'icon',  cms.media_json(k.icon_media_id))
+                      ORDER BY k.display_order, k.id)
+               FROM cms.hero_kpis k
+              WHERE k.hero_id = h.id AND k.is_active
+           ), '[]'::jsonb)
+         )
+    FROM cms.hero_sections h
+   WHERE h.section_id = p_section_id;
+$$;
+
 CREATE OR REPLACE FUNCTION cms.media_json(p_id BIGINT)
 RETURNS JSONB
 LANGUAGE sql
@@ -4828,13 +1987,6 @@ AS $$
    WHERE m.id = p_id AND m.is_active;
 $$;
 
--- ---------------------------------------------------------------------------
--- nav_children — one level of a menu, and everything under it
---
--- plpgsql rather than sql because the body recurses: a SQL function cannot
--- reference itself at creation time, while plpgsql resolves the call when it
--- runs. The footer nests two levels today; nothing here assumes that depth.
--- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION cms.nav_children(p_menu_id BIGINT, p_parent_id BIGINT)
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -4887,14 +2039,95 @@ AS $$
    WHERE m.is_active;
 $$;
 
--- ---------------------------------------------------------------------------
--- section_block_json — the shell every fold shares
---
--- Returns an object even when no section_blocks row exists yet, so a fold that
--- has never been edited renders with empty strings rather than crashing on a
--- null. Empty-string defaults come from the table, not from here.
--- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION cms.page_in_cms(p_page_slug TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+AS $$ SELECT btrim(p_page_slug) <> 'sector'; $$;
+
+CREATE OR REPLACE FUNCTION cms.public_page_payload_all(p_page_slug TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  v_page     cms.pages;
+  v_sections JSONB := '[]'::jsonb;
+  v_sec      RECORD;
+BEGIN
+  SELECT * INTO v_page FROM cms.pages WHERE slug = p_page_slug AND is_active;
+
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  FOR v_sec IN
+    SELECT s.id, s.section_key, s.name, s.display_order
+      FROM cms.page_sections s
+     WHERE s.page_id = v_page.id AND s.is_active
+     ORDER BY s.display_order, s.id
+  LOOP
+    /* The brackets matter — see 011. */
+    v_sections := v_sections || (
+      jsonb_build_object(
+        'key',   v_sec.section_key,
+        'name',  v_sec.name,
+        'order', v_sec.display_order,
+        'block', cms.section_block_json(v_sec.id),
+        'tabs',  cms.section_tabs_json(v_sec.id, v_sec.section_key)
+      )
+      || cms.section_items_json(v_sec.id, v_sec.section_key)
+    );
+  END LOOP;
+
+  RETURN cms.public_site_payload() || jsonb_build_object(
+    'page', jsonb_build_object('slug', v_page.slug, 'name', v_page.name, 'route', v_page.route),
+    'seo', (
+      SELECT jsonb_build_object(
+               'title',         s.meta_title,
+               'description',   s.meta_description,
+               'keywords',      to_jsonb(s.meta_keywords),
+               'canonical',     s.canonical_url,
+               'ogTitle',       s.og_title,
+               'ogDescription', s.og_description,
+               'ogImage',       cms.media_json(s.og_image_media_id),
+               'robots',        s.robots
+             )
+        FROM cms.seo_metadata s WHERE s.page_id = v_page.id
+    ),
+    'sections', v_sections
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION cms.resolve_media(p_data JSONB)
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+SECURITY DEFINER SET search_path = cms, public
+AS $$
+  SELECT coalesce(
+           jsonb_object_agg(
+             CASE WHEN right(e.key, 6) = '_media' THEN left(e.key, length(e.key) - 6) ELSE e.key END,
+             CASE
+               WHEN right(e.key, 6) = '_media' THEN
+                 CASE
+                   WHEN (e.value #>> '{}') ~ '^[0-9]+$' THEN cms.media_json((e.value #>> '{}')::BIGINT)
+                   ELSE 'null'::jsonb
+                 END
+               ELSE e.value
+             END),
+           '{}'::jsonb)
+    FROM jsonb_each(coalesce(p_data, '{}'::jsonb)) AS e;
+$$;
+
 CREATE OR REPLACE FUNCTION cms.section_block_json(p_section_id BIGINT)
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+AS $$ SELECT cms.section_block_json_legacy(cms.shared_section_id(p_section_id)); $$;
+
+CREATE OR REPLACE FUNCTION cms.section_block_json_legacy(p_section_id BIGINT)
 RETURNS JSONB
 LANGUAGE sql
 STABLE
@@ -4932,203 +2165,73 @@ AS $$
          );
 $$;
 
--- ---------------------------------------------------------------------------
--- tab_items_json — the rows that hang off one tab
---
--- Four folds are tab-driven and each stores a different row type, so the tab
--- key alone is not enough: the section key selects the table. A section that
--- has tabs but no per-tab rows returns an empty object rather than null.
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.tab_items_json(p_section_key TEXT, p_tab_id BIGINT)
+CREATE OR REPLACE FUNCTION cms.section_id_for(p_page_slug TEXT, p_section_key TEXT)
+RETURNS BIGINT
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT s.id
+    FROM cms.page_sections s
+    JOIN cms.pages p ON p.id = s.page_id
+   WHERE p.slug = btrim(p_page_slug)
+     AND s.section_key = btrim(p_section_key);
+$$;
+
+CREATE OR REPLACE FUNCTION cms.section_in_cms(p_section_key TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+AS $$ SELECT p_section_key NOT IN ('market-pulse', 'ipos', 'pricing', 'sticky-nudge'); $$;
+
+CREATE OR REPLACE FUNCTION cms.section_items_json(p_section_id BIGINT, p_section_key TEXT)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
 AS $$
 DECLARE
-  v JSONB := '{}'::jsonb;
+  v JSONB := cms.section_items_json_legacy(cms.shared_section_id(p_section_id), p_section_key);
 BEGIN
-  IF p_section_key = 'ipos' THEN
+  IF p_section_key = 'bento' THEN
+    v := jsonb_set(v, '{cards}', coalesce((
+      SELECT jsonb_agg(e.card ORDER BY e.position)
+        FROM jsonb_array_elements(v -> 'cards') WITH ORDINALITY AS e(card, position)
+       WHERE e.position <= 4
+    ), '[]'::jsonb));
+
+  ELSIF p_section_key = 'purpose' THEN
+    v := jsonb_set(v, '{cards}', coalesce((
+      SELECT jsonb_agg(e.card || jsonb_build_object('ctaNewTab', c.cta_new_tab) ORDER BY e.position)
+        FROM jsonb_array_elements(v -> 'cards') WITH ORDINALITY AS e(card, position)
+        JOIN cms.purpose_cards c ON c.id = (e.card ->> 'id')::BIGINT
+    ), '[]'::jsonb));
+
+  ELSIF p_section_key = 'news' THEN
     SELECT jsonb_build_object('items', coalesce(jsonb_agg(
              jsonb_build_object(
-               'id',                i.id,
-               'name',              i.name,
-               'status',            i.status,
-               'dateRange',         i.date_range,
-               'priceBand',         i.price_band,
-               'issueSize',         i.issue_size,
-               'minInvestment',     i.min_investment,
-               'minInvestmentUnit', i.min_investment_unit,
-               'listingNote',       i.listing_note,
-               'listingDate',       i.listing_date,
-               'closingNote',       i.closing_note,
-               'closingDate',       i.closing_date,
-               'applyLabel',        i.apply_label,
-               'applyHref',         i.apply_href,
-               'knowMoreLabel',     i.know_more_label,
-               'knowMoreHref',      i.know_more_href
-             ) ORDER BY i.display_order, i.id
+               'id',        n.id,
+               'title',     n.title,
+               'timestamp', n.published_label,
+               'href',      n.href,
+               'isLead',    n.position = 1,
+               'image',     cms.media_json(n.image_media_id)
+             ) ORDER BY n.position
            ), '[]'::jsonb))
       INTO v
-      FROM cms.ipo_items i
-     WHERE i.tab_id = p_tab_id AND i.is_active;
-
-  ELSIF p_section_key = 'offerings' THEN
-    SELECT jsonb_build_object('cards', coalesce(jsonb_agg(
-             jsonb_build_object(
-               'id',             c.id,
-               'slug',           c.slug,
-               'title',          c.title,
-               'lede',           c.lede,
-               'highlightLead',  c.highlight_lead,
-               'highlight',      c.highlight,
-               'ctaLabel',       c.cta_label,
-               'ctaLabelMobile', c.cta_label_mobile,
-               'ctaHref',        c.cta_href,
-               'mobileOrder',    c.mobile_order,
-               'art',            cms.media_json(c.art_media_id),
-               'artMobile',      cms.media_json(c.art_mobile_media_id)
-             ) ORDER BY c.display_order, c.id
-           ), '[]'::jsonb))
-      INTO v
-      FROM cms.offering_cards c
-     WHERE c.tab_id = p_tab_id AND c.is_active;
-
-  ELSIF p_section_key = 'platform' THEN
-    v := jsonb_build_object(
-      'steps', coalesce((
-        SELECT jsonb_agg(jsonb_build_object('id', s.id, 'title', s.title, 'body', s.body)
-                         ORDER BY s.display_order, s.id)
-          FROM cms.platform_steps s WHERE s.tab_id = p_tab_id AND s.is_active
-      ), '[]'::jsonb),
-      'panels', coalesce((
-        SELECT jsonb_agg(jsonb_build_object(
-                 'id', p.id, 'stepIndex', p.step_index, 'image', cms.media_json(p.media_id))
-                 ORDER BY p.display_order, p.step_index, p.id)
-          FROM cms.platform_panels p WHERE p.tab_id = p_tab_id AND p.is_active
-      ), '[]'::jsonb)
-    );
-
-  ELSIF p_section_key = 'research' THEN
-    SELECT jsonb_build_object('reports', coalesce(jsonb_agg(
-             jsonb_build_object(
-               'id',    r.id,
-               'title', r.title,
-               'kind',  r.kind,
-               'date',  r.published_on,
-               'href',  r.href,
-               'cover', cms.media_json(r.cover_media_id)
-             ) ORDER BY r.display_order, r.id
-           ), '[]'::jsonb))
-      INTO v
-      FROM cms.research_reports r
-     WHERE r.tab_id = p_tab_id AND r.is_active;
-
-  ELSIF p_section_key = 'learn' THEN
-    SELECT jsonb_build_object('lessons', coalesce(jsonb_agg(
-             jsonb_build_object(
-               'id',        l.id,
-               'title',     l.title,
-               'duration',  l.duration,
-               'date',      l.published_on,
-               'href',      l.href,
-               'thumbnail', cms.media_json(l.thumbnail_media_id)
-             ) ORDER BY l.display_order, l.id
-           ), '[]'::jsonb))
-      INTO v
-      FROM cms.lessons l
-     WHERE l.tab_id = p_tab_id AND l.is_active;
+      FROM (SELECT i.*, row_number() OVER (ORDER BY i.display_order, i.id) AS position
+              FROM cms.news_items i
+             WHERE i.section_id = p_section_id AND i.is_active) AS n
+     WHERE n.position <= 4;
   END IF;
 
-  RETURN coalesce(v, '{}'::jsonb);
+  IF EXISTS (SELECT 1 FROM cms.content_blocks WHERE section_id = p_section_id)
+     OR EXISTS (SELECT 1 FROM cms.content_items WHERE section_id = p_section_id) THEN
+    v := v || jsonb_build_object('content', cms.content_json(p_section_id));
+  END IF;
+  RETURN v;
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION cms.section_tabs_json(p_section_id BIGINT, p_section_key TEXT)
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT coalesce(
-           jsonb_agg(
-             jsonb_build_object(
-               'id',        t.id,
-               'key',       t.tab_key,
-               'label',     t.label,
-               'transition', CASE
-                               WHEN t.transition_duration_ms IS NULL AND t.transition_easing IS NULL
-                                 THEN NULL
-                               ELSE jsonb_build_object(
-                                      'durationMs', t.transition_duration_ms,
-                                      'easing',     t.transition_easing)
-                             END
-             ) || cms.tab_items_json(p_section_key, t.id)
-             ORDER BY t.display_order, t.id
-           ),
-           '[]'::jsonb
-         )
-    FROM cms.section_tabs t
-   WHERE t.section_id = p_section_id AND t.is_active;
-$$;
-
--- ---------------------------------------------------------------------------
--- hero_json — the hero fold's own tables
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.hero_json(p_section_id BIGINT)
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT jsonb_build_object(
-           'titleLead',      h.title_lead,
-           'subtext',        jsonb_build_array(h.subtext_line_1, h.subtext_line_2),
-           'watermarkLeft',  h.watermark_left,
-           'watermarkRight', h.watermark_right,
-           'mockup',         cms.media_json(h.mockup_media_id),
-           'form', jsonb_build_object(
-             'nameLabel',             h.form_name_label,
-             'namePlaceholder',       h.form_name_placeholder,
-             'mobileLabel',           h.form_mobile_label,
-             'mobilePlaceholder',     h.form_mobile_placeholder,
-             'mobileHelp',            h.form_mobile_help,
-             'consentLabel',          h.form_consent_label,
-             'submitLabel',           h.form_submit_label
-           ),
-           'formMobile', jsonb_build_object(
-             'nameLabel',         h.form_name_label_mobile,
-             'namePlaceholder',   h.form_name_placeholder_mobile,
-             'mobileLabel',       h.form_mobile_label_mobile,
-             'mobilePlaceholder', h.form_mobile_placeholder_mobile
-           ),
-           'lines', coalesce((
-             SELECT jsonb_agg(jsonb_build_array(l.line_1, l.line_2)
-                              ORDER BY l.display_order, l.id)
-               FROM cms.hero_rotating_lines l
-              WHERE l.hero_id = h.id AND l.is_active
-           ), '[]'::jsonb),
-           'kpis', coalesce((
-             SELECT jsonb_agg(jsonb_build_object(
-                      'id',    k.id,
-                      'key',   k.kpi_key,
-                      'kind',  k.kind,
-                      'value', k.value,
-                      'label', k.label,
-                      'icon',  cms.media_json(k.icon_media_id))
-                      ORDER BY k.display_order, k.id)
-               FROM cms.hero_kpis k
-              WHERE k.hero_id = h.id AND k.is_active
-           ), '[]'::jsonb)
-         )
-    FROM cms.hero_sections h
-   WHERE h.section_id = p_section_id;
-$$;
-
--- ---------------------------------------------------------------------------
--- section_items_json — the rows a fold owns directly (not through a tab)
---
--- One branch per fold. A fold whose rows all hang off tabs returns an empty
--- object here and carries its content inside `tabs` instead.
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.section_items_json(p_section_id BIGINT, p_section_key TEXT)
+CREATE OR REPLACE FUNCTION cms.section_items_json_legacy(p_section_id BIGINT, p_section_key TEXT)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
@@ -5292,6 +2395,66 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION cms.section_tabs_json(p_section_id BIGINT, p_section_key TEXT)
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT coalesce(
+           jsonb_agg(
+             jsonb_build_object(
+               'id',        t.id,
+               'key',       t.tab_key,
+               'label',     t.label,
+               'transition', CASE
+                               WHEN t.transition_duration_ms IS NULL AND t.transition_easing IS NULL
+                                 THEN NULL
+                               ELSE jsonb_build_object(
+                                      'durationMs', t.transition_duration_ms,
+                                      'easing',     t.transition_easing)
+                             END
+             ) || cms.tab_items_json(p_section_key, t.id)
+             ORDER BY t.display_order, t.id
+           ),
+           '[]'::jsonb
+         )
+    FROM cms.section_tabs t
+   WHERE t.section_id = p_section_id AND t.is_active;
+$$;
+
+CREATE OR REPLACE FUNCTION cms.shared_section_id(p_section_id BIGINT)
+RETURNS BIGINT
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT coalesce(
+           (SELECT cms.section_id_for('home', s.section_key)
+              FROM cms.page_sections s
+             WHERE s.id = p_section_id AND s.section_key = 'app-promo'),
+           p_section_id);
+$$;
+
+CREATE OR REPLACE FUNCTION cms.site_settings_json()
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT jsonb_build_object(
+           'brandName',         g.brand_name,
+           'legalName',         g.legal_name,
+           'address',           g.address,
+           'phone',             g.phone,
+           'email',             g.email,
+           'searchPlaceholder', g.search_placeholder,
+           'connectLabel',      g.connect_label,
+           'stocksHeading',     g.stocks_heading,
+           'logo',              cms.media_json(g.logo_media_id),
+           'footerLogo',        cms.media_json(g.footer_logo_media_id)
+         )
+    FROM cms.site_settings g
+   WHERE g.id;
+$$;
+
 CREATE OR REPLACE FUNCTION cms.stats_json(p_section_id BIGINT)
 RETURNS JSONB
 LANGUAGE sql
@@ -5315,1978 +2478,6 @@ AS $$
    WHERE s.section_id = p_section_id AND s.is_active;
 $$;
 
--- ---------------------------------------------------------------------------
--- footer_json — the chrome that is not a page section
---
--- Link columns come from navigation_menus, so they are already in nav_menus_json
--- and are not repeated here. What is left is the footer's own content: the
--- legal blocks, the stock index letters and the keyword chips.
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.footer_json()
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT jsonb_build_object(
-           'legal', coalesce((
-             SELECT jsonb_object_agg(l.content_key, l.body)
-               FROM cms.legal_content l WHERE l.is_active
-           ), '{}'::jsonb),
-           'stockLetters', coalesce((
-             SELECT jsonb_agg(jsonb_build_object('letter', s.letter, 'href', s.href)
-                              ORDER BY s.display_order, s.id)
-               FROM cms.stock_index_letters s WHERE s.is_active
-           ), '[]'::jsonb),
-           'stockLinks', coalesce((
-             SELECT jsonb_agg(jsonb_build_object('label', s.label, 'href', s.href)
-                              ORDER BY s.display_order, s.id)
-               FROM cms.stock_links s WHERE s.is_active
-           ), '[]'::jsonb)
-         );
-$$;
-
--- ---------------------------------------------------------------------------
--- public_page_payload — the whole thing
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.public_page_payload(p_page_slug TEXT)
-RETURNS JSONB
-LANGUAGE plpgsql
-STABLE
-AS $$
-DECLARE
-  v_page     cms.pages;
-  v_sections JSONB := '[]'::jsonb;
-  v_sec      RECORD;
-BEGIN
-  SELECT * INTO v_page FROM cms.pages WHERE slug = p_page_slug AND is_active;
-
-  /* NULL rather than an empty document: the caller must be able to tell
-     "no such page" from "a page with nothing on it". */
-  IF NOT FOUND THEN
-    RETURN NULL;
-  END IF;
-
-  FOR v_sec IN
-    SELECT s.id, s.section_key, s.name, s.display_order
-      FROM cms.page_sections s
-     WHERE s.page_id = v_page.id AND s.is_active
-     ORDER BY s.display_order, s.id
-  LOOP
-    v_sections := v_sections || jsonb_build_object(
-      'key',   v_sec.section_key,
-      'name',  v_sec.name,
-      'order', v_sec.display_order,
-      'block', cms.section_block_json(v_sec.id),
-      'tabs',  cms.section_tabs_json(v_sec.id, v_sec.section_key)
-    ) || cms.section_items_json(v_sec.id, v_sec.section_key);
-  END LOOP;
-
-  RETURN jsonb_build_object(
-    'page', jsonb_build_object('slug', v_page.slug, 'name', v_page.name, 'route', v_page.route),
-    'seo', (
-      SELECT jsonb_build_object(
-               'title',         s.meta_title,
-               'description',   s.meta_description,
-               'keywords',      to_jsonb(s.meta_keywords),
-               'canonical',     s.canonical_url,
-               'ogTitle',       s.og_title,
-               'ogDescription', s.og_description,
-               'ogImage',       cms.media_json(s.og_image_media_id),
-               'robots',        s.robots
-             )
-        FROM cms.seo_metadata s WHERE s.page_id = v_page.id
-    ),
-    'settings', (
-      SELECT jsonb_build_object(
-               'brandName',         g.brand_name,
-               'legalName',         g.legal_name,
-               'address',           g.address,
-               'phone',             g.phone,
-               'email',             g.email,
-               'searchPlaceholder', g.search_placeholder,
-               'logo',              cms.media_json(g.logo_media_id),
-               'footerLogo',        cms.media_json(g.footer_logo_media_id)
-             )
-        FROM cms.site_settings g WHERE g.id
-    ),
-    'menus',    cms.nav_menus_json(),
-    'footer',   cms.footer_json(),
-    'sections', v_sections
-  );
-END;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('007_public_payload.sql');
-
-
--- ==========================================================================
--- MIGRATION 008_overview.sql
--- ==========================================================================
--- ============================================================================
--- 008_overview.sql — the dashboard's landing figures.
---
--- The Overview screen wants a handful of counts. It could ask for each list
--- and measure its length, but that ships every row of every table across the
--- wire to produce fifteen integers. One function, one round trip.
---
--- Counts are of rows an editor can act on, so inactive rows are included:
--- "12 FAQs, 2 switched off" is the useful reading, and hiding the disabled
--- ones would make the number disagree with the screen that lists them.
--- ============================================================================
-
-SET search_path = cms, public;
-
-CREATE OR REPLACE FUNCTION cms.overview_counts()
-RETURNS TABLE (
-  label    TEXT,
-  total    BIGINT,
-  inactive BIGINT
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT 'Sections'::TEXT, count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.page_sections
-  UNION ALL
-  SELECT 'Media assets', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.media_assets
-  UNION ALL
-  SELECT 'Navigation links', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.navigation_items
-  UNION ALL
-  SELECT 'Administrators', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.admin_users
-  UNION ALL
-  SELECT 'IPOs', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.ipo_items
-  UNION ALL
-  SELECT 'Offering cards', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.offering_cards
-  UNION ALL
-  SELECT 'Research reports', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.research_reports
-  UNION ALL
-  SELECT 'Lessons', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.lessons
-  UNION ALL
-  SELECT 'News stories', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.news_items
-  UNION ALL
-  SELECT 'Testimonials', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.testimonials
-  UNION ALL
-  SELECT 'Pricing plans', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.pricing_plans
-  UNION ALL
-  SELECT 'FAQs', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.faq_items
-  UNION ALL
-  SELECT 'Promotional banners', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.promo_banners;
-$$;
-
--- ---------------------------------------------------------------------------
--- banner_schedule_state — what the Promotional Banners table shows in its
--- status column. The rule lives next to the payload's, not in the dashboard,
--- so "live" cannot come to mean two different things.
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.banner_schedule_state(
-  p_is_active BOOLEAN,
-  p_starts_at TIMESTAMPTZ,
-  p_ends_at   TIMESTAMPTZ
-)
-RETURNS TEXT
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT CASE
-           WHEN NOT p_is_active                              THEN 'disabled'
-           WHEN p_starts_at IS NOT NULL AND p_starts_at > now() THEN 'scheduled'
-           WHEN p_ends_at   IS NOT NULL AND p_ends_at  <= now() THEN 'expired'
-           ELSE 'live'
-         END;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('008_overview.sql');
-
-
--- ==========================================================================
--- MIGRATION 009_media_usage.sql
--- ==========================================================================
--- ============================================================================
--- 009_media_usage.sql — make "is this image in use?" mean all of the schema.
---
--- cms.media_delete in 002 refuses to delete an asset that is referenced, and
--- checked the five tables that existed then. 003 added eighteen more that
--- point at media_assets. Left as it was, deleting a bento card's artwork
--- would succeed and silently null the card's reference, while deleting the
--- hero's mockup would be refused — the same action with two different
--- outcomes depending on which fold happened to use the file.
---
--- cms.media_usage also gives the dashboard something honest to show: not just
--- "in use" but where, so an editor can go and change those rows first.
--- ============================================================================
-
-SET search_path = cms, public;
-
-CREATE OR REPLACE FUNCTION cms.media_usage(p_id BIGINT)
-RETURNS TABLE (
-  location TEXT,
-  uses     BIGINT
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM (
-    SELECT 'Site settings'::TEXT, count(*) FROM cms.site_settings
-     WHERE logo_media_id = p_id OR footer_logo_media_id = p_id
-    UNION ALL
-    SELECT 'SEO — Open Graph image', count(*) FROM cms.seo_metadata
-     WHERE og_image_media_id = p_id
-    UNION ALL
-    SELECT 'Navigation icons', count(*) FROM cms.navigation_items
-     WHERE icon_media_id = p_id
-    UNION ALL
-    SELECT 'Hero mockup', count(*) FROM cms.hero_sections WHERE mockup_media_id = p_id
-    UNION ALL
-    SELECT 'Hero KPI icons', count(*) FROM cms.hero_kpis WHERE icon_media_id = p_id
-    UNION ALL
-    SELECT 'Section images and backgrounds', count(*) FROM cms.section_blocks
-     WHERE image_media_id = p_id OR image_mobile_media_id = p_id
-        OR background_media_id = p_id OR background_mobile_media_id = p_id
-    UNION ALL
-    SELECT 'Statistics icons', count(*) FROM cms.stat_items WHERE icon_media_id = p_id
-    UNION ALL
-    SELECT 'Bento card artwork', count(*) FROM cms.bento_cards
-     WHERE art_media_id = p_id OR art_secondary_media_id = p_id
-    UNION ALL
-    SELECT 'Offering card artwork', count(*) FROM cms.offering_cards
-     WHERE art_media_id = p_id OR art_mobile_media_id = p_id
-    UNION ALL
-    SELECT 'Purpose card artwork', count(*) FROM cms.purpose_cards WHERE art_media_id = p_id
-    UNION ALL
-    SELECT 'Platform panels', count(*) FROM cms.platform_panels WHERE media_id = p_id
-    UNION ALL
-    SELECT 'Research covers', count(*) FROM cms.research_reports WHERE cover_media_id = p_id
-    UNION ALL
-    SELECT 'News images', count(*) FROM cms.news_items WHERE image_media_id = p_id
-    UNION ALL
-    SELECT 'Lesson thumbnails', count(*) FROM cms.lessons WHERE thumbnail_media_id = p_id
-    UNION ALL
-    SELECT 'Pricing plan icons', count(*) FROM cms.pricing_plans WHERE icon_media_id = p_id
-    UNION ALL
-    SELECT 'Promotional banners', count(*) FROM cms.promo_banners
-     WHERE image_media_id = p_id OR image_mobile_media_id = p_id
-  ) AS usage(location, uses)
-   WHERE usage.uses > 0
-   ORDER BY usage.uses DESC, usage.location;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.media_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_uses  BIGINT;
-  v_where TEXT;
-BEGIN
-  SELECT coalesce(sum(uses), 0), string_agg(location, ', ' ORDER BY location)
-    INTO v_uses, v_where
-    FROM cms.media_usage(p_id);
-
-  IF v_uses > 0 THEN
-    /* Named places rather than a bare count: "used in 3 places" leaves an
-       editor hunting, and the hunt is across twenty screens. */
-    RAISE EXCEPTION 'Media asset % is still used in: %', p_id, v_where
-      USING ERRCODE = 'restrict_violation';
-  END IF;
-
-  DELETE FROM cms.media_assets WHERE id = p_id;
-  RETURN FOUND;
-END;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('009_media_usage.sql');
-
-
--- ==========================================================================
--- MIGRATION 010_username_login.sql
--- ==========================================================================
--- ============================================================================
--- 010_username_login.sql — sign in with a numeric username, not an email.
---
--- 001 made the email address the login identity and constrained it to look
--- like an email. The dashboard is for SBI Securities staff, who are
--- identified by a numeric staff code, so the identity moves to `username`:
--- digits only, unique, and the thing the sign-in form asks for.
---
--- The email column stays, because an administrator still has a contact
--- address and the media library records who uploaded what — but it is now
--- optional, and it is no longer how anyone signs in.
---
--- Two functions are dropped rather than replaced: CREATE OR REPLACE cannot
--- rename an input parameter or change a return type, and both change here.
--- ============================================================================
-
-SET search_path = cms, public;
-
--- ---------------------------------------------------------------------------
--- schema
--- ---------------------------------------------------------------------------
-
-ALTER TABLE cms.admin_users
-  ADD COLUMN IF NOT EXISTS username TEXT;
-
--- Digits only, and long enough to be a staff code rather than a typo.
-ALTER TABLE cms.admin_users
-  DROP CONSTRAINT IF EXISTS admin_users_username_check;
-
-ALTER TABLE cms.admin_users
-  ADD CONSTRAINT admin_users_username_check
-  CHECK (username IS NULL OR username ~ '^[0-9]{4,20}$');
-
--- A plain unique index, not a partial one: PostgreSQL already treats NULLs as
--- distinct, so accounts without a username coexist, and ON CONFLICT (username)
--- can infer this index without having to repeat a predicate.
-CREATE UNIQUE INDEX IF NOT EXISTS admin_users_username_key
-  ON cms.admin_users (username);
-
--- An account created before this migration has no username and therefore
--- cannot sign in. That is deliberate: inventing one from the email address
--- would silently hand somebody a credential nobody chose.
-ALTER TABLE cms.admin_users ALTER COLUMN email DROP NOT NULL;
-
-ALTER TABLE cms.admin_users
-  DROP CONSTRAINT IF EXISTS admin_users_email_check;
-
-ALTER TABLE cms.admin_users
-  ADD CONSTRAINT admin_users_email_check
-  CHECK (email IS NULL OR email ~ '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$');
-
--- ---------------------------------------------------------------------------
--- functions
--- ---------------------------------------------------------------------------
-
-CREATE OR REPLACE FUNCTION cms.admin_user_get_by_username(p_username TEXT)
-RETURNS cms.admin_users
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT * FROM cms.admin_users WHERE username = btrim(p_username);
-$$;
-
-DROP FUNCTION IF EXISTS cms.admin_user_create(TEXT, TEXT, TEXT, TEXT, TEXT);
-
-CREATE OR REPLACE FUNCTION cms.admin_user_create(
-  p_username      TEXT,
-  p_full_name     TEXT,
-  p_password_hash TEXT,
-  p_password_salt TEXT,
-  p_role          TEXT DEFAULT 'editor',
-  p_email         TEXT DEFAULT NULL
-)
-RETURNS cms.admin_users
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.admin_users;
-BEGIN
-  INSERT INTO cms.admin_users (username, email, full_name, password_hash, password_salt, role)
-  VALUES (
-    btrim(p_username),
-    nullif(btrim(coalesce(p_email, '')), ''),
-    btrim(p_full_name),
-    p_password_hash,
-    p_password_salt,
-    p_role
-  )
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-EXCEPTION
-  WHEN unique_violation THEN
-    RAISE EXCEPTION 'An account already exists for username %', p_username
-      USING ERRCODE = 'unique_violation';
-END;
-$$;
-
--- session_resolve carries the username so the dashboard can name the signed-in
--- user without a second query, and so it has something to show for an account
--- with no email address.
-DROP FUNCTION IF EXISTS cms.session_resolve(TEXT);
-
-CREATE OR REPLACE FUNCTION cms.session_resolve(p_token_hash TEXT)
-RETURNS TABLE (
-  session_id BIGINT,
-  user_id    BIGINT,
-  username   TEXT,
-  email      TEXT,
-  full_name  TEXT,
-  role       TEXT,
-  expires_at TIMESTAMPTZ
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT s.id, u.id, u.username, u.email, u.full_name, u.role, s.expires_at
-    FROM cms.admin_sessions s
-    JOIN cms.admin_users u ON u.id = s.user_id
-   WHERE s.token_hash = p_token_hash
-     AND s.revoked_at IS NULL
-     AND s.expires_at > now()
-     AND u.is_active;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('010_username_login.sql');
-
-
--- ==========================================================================
--- MIGRATION 011_payload_merge_fix.sql
--- ==========================================================================
--- ============================================================================
--- 011_payload_merge_fix.sql — one pair of brackets.
---
--- 007 built each section like this:
---
---   v_sections := v_sections || jsonb_build_object(...) || cms.section_items_json(...);
---
--- `||` is left-associative, so that reads as
---
---   (v_sections || shell) || items
---
--- and `jsonb_array || jsonb_object` APPENDS the object as a new element. The
--- shell went in as one entry and the fold's own rows went in as a second,
--- so the home page came back with thirty sections instead of fifteen: every
--- odd entry a shell with no content, every even one content with no key.
---
--- The intent was to merge the two objects and append the result once. Object
--- against object is a merge; array against object is an append. The fix is to
--- make the merge happen first.
--- ============================================================================
-
-SET search_path = cms, public;
-
-CREATE OR REPLACE FUNCTION cms.public_page_payload(p_page_slug TEXT)
-RETURNS JSONB
-LANGUAGE plpgsql
-STABLE
-AS $$
-DECLARE
-  v_page     cms.pages;
-  v_sections JSONB := '[]'::jsonb;
-  v_sec      RECORD;
-BEGIN
-  SELECT * INTO v_page FROM cms.pages WHERE slug = p_page_slug AND is_active;
-
-  /* NULL rather than an empty document: the caller must be able to tell
-     "no such page" from "a page with nothing on it". */
-  IF NOT FOUND THEN
-    RETURN NULL;
-  END IF;
-
-  FOR v_sec IN
-    SELECT s.id, s.section_key, s.name, s.display_order
-      FROM cms.page_sections s
-     WHERE s.page_id = v_page.id AND s.is_active
-     ORDER BY s.display_order, s.id
-  LOOP
-    v_sections := v_sections || (
-      jsonb_build_object(
-        'key',   v_sec.section_key,
-        'name',  v_sec.name,
-        'order', v_sec.display_order,
-        'block', cms.section_block_json(v_sec.id),
-        'tabs',  cms.section_tabs_json(v_sec.id, v_sec.section_key)
-      )
-      || cms.section_items_json(v_sec.id, v_sec.section_key)
-    );
-  END LOOP;
-
-  RETURN jsonb_build_object(
-    'page', jsonb_build_object('slug', v_page.slug, 'name', v_page.name, 'route', v_page.route),
-    'seo', (
-      SELECT jsonb_build_object(
-               'title',         s.meta_title,
-               'description',   s.meta_description,
-               'keywords',      to_jsonb(s.meta_keywords),
-               'canonical',     s.canonical_url,
-               'ogTitle',       s.og_title,
-               'ogDescription', s.og_description,
-               'ogImage',       cms.media_json(s.og_image_media_id),
-               'robots',        s.robots
-             )
-        FROM cms.seo_metadata s WHERE s.page_id = v_page.id
-    ),
-    'settings', (
-      SELECT jsonb_build_object(
-               'brandName',         g.brand_name,
-               'legalName',         g.legal_name,
-               'address',           g.address,
-               'phone',             g.phone,
-               'email',             g.email,
-               'searchPlaceholder', g.search_placeholder,
-               'logo',              cms.media_json(g.logo_media_id),
-               'footerLogo',        cms.media_json(g.footer_logo_media_id)
-             )
-        FROM cms.site_settings g WHERE g.id
-    ),
-    'menus',    cms.nav_menus_json(),
-    'footer',   cms.footer_json(),
-    'sections', v_sections
-  );
-END;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('011_payload_merge_fix.sql');
-
-
--- ==========================================================================
--- MIGRATION 012_session_create_search_path.sql
--- ==========================================================================
--- ============================================================================
--- 012_session_create_search_path.sql — qualify one call.
---
--- cms.session_create called `try_cast_inet(p_ip_address)` with no schema. That
--- resolved fine while 002 was being applied, because the migration file opens
--- with `SET search_path = cms, public` — but that is a setting on the session
--- doing the applying, not on the function. At runtime the application connects
--- with the default search_path (`"$user", public`), cms is not on it, and the
--- call fails with 42883 undefined_function.
---
--- It only ever surfaced on a successful sign-in: every failing login returns
--- before a session is created, so the first person to type the right password
--- was always going to be the one to find it.
---
--- Every other cross-function call in the schema is already qualified — this
--- was the only one — so the fix is to make this one match, rather than to
--- pin a search_path the rest of the schema does not rely on.
--- ============================================================================
-
-SET search_path = cms, public;
-
-CREATE OR REPLACE FUNCTION cms.session_create(
-  p_user_id    BIGINT,
-  p_token_hash TEXT,
-  p_expires_at TIMESTAMPTZ,
-  p_user_agent TEXT DEFAULT NULL,
-  p_ip_address TEXT DEFAULT NULL
-)
-RETURNS cms.admin_sessions
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.admin_sessions;
-BEGIN
-  INSERT INTO cms.admin_sessions (user_id, token_hash, expires_at, user_agent, ip_address)
-  VALUES (
-    p_user_id,
-    p_token_hash,
-    p_expires_at,
-    p_user_agent,
-    -- A malformed forwarded-for header should not fail a login.
-    CASE WHEN p_ip_address IS NULL OR btrim(p_ip_address) = '' THEN NULL
-         ELSE cms.try_cast_inet(p_ip_address) END
-  )
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('012_session_create_search_path.sql');
-
-
--- ==========================================================================
--- MIGRATION 013_public_site_payload.sql
--- ==========================================================================
--- ============================================================================
--- 013_public_site_payload.sql — the chrome, on its own.
---
--- The header and footer render on every marketing route, not just the home
--- page. They are already inside cms.public_page_payload because that document
--- carries `settings`, `menus` and `footer` alongside the page's sections —
--- but a /blogs page asking for the home page's payload just to find out what
--- the wordmark says would be reading the wrong thing and would couple two
--- unrelated caches together.
---
--- So the chrome gets its own call. The two share every helper, so there is no
--- second definition of what a menu or a media reference looks like: only a
--- second door into the same functions.
--- ============================================================================
-
-SET search_path = cms, public;
-
-CREATE OR REPLACE FUNCTION cms.site_settings_json()
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT jsonb_build_object(
-           'brandName',         g.brand_name,
-           'legalName',         g.legal_name,
-           'address',           g.address,
-           'phone',             g.phone,
-           'email',             g.email,
-           'searchPlaceholder', g.search_placeholder,
-           'logo',              cms.media_json(g.logo_media_id),
-           'footerLogo',        cms.media_json(g.footer_logo_media_id)
-         )
-    FROM cms.site_settings g
-   WHERE g.id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.public_site_payload()
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT jsonb_build_object(
-           'settings', cms.site_settings_json(),
-           'menus',    cms.nav_menus_json(),
-           'footer',   cms.footer_json()
-         );
-$$;
-
--- public_page_payload now builds its settings from the same function, so the
--- header cannot describe the brand one way on the home page and another way
--- on /blogs.
-CREATE OR REPLACE FUNCTION cms.public_page_payload(p_page_slug TEXT)
-RETURNS JSONB
-LANGUAGE plpgsql
-STABLE
-AS $$
-DECLARE
-  v_page     cms.pages;
-  v_sections JSONB := '[]'::jsonb;
-  v_sec      RECORD;
-BEGIN
-  SELECT * INTO v_page FROM cms.pages WHERE slug = p_page_slug AND is_active;
-
-  IF NOT FOUND THEN
-    RETURN NULL;
-  END IF;
-
-  FOR v_sec IN
-    SELECT s.id, s.section_key, s.name, s.display_order
-      FROM cms.page_sections s
-     WHERE s.page_id = v_page.id AND s.is_active
-     ORDER BY s.display_order, s.id
-  LOOP
-    /* The brackets matter — see 011. */
-    v_sections := v_sections || (
-      jsonb_build_object(
-        'key',   v_sec.section_key,
-        'name',  v_sec.name,
-        'order', v_sec.display_order,
-        'block', cms.section_block_json(v_sec.id),
-        'tabs',  cms.section_tabs_json(v_sec.id, v_sec.section_key)
-      )
-      || cms.section_items_json(v_sec.id, v_sec.section_key)
-    );
-  END LOOP;
-
-  RETURN cms.public_site_payload() || jsonb_build_object(
-    'page', jsonb_build_object('slug', v_page.slug, 'name', v_page.name, 'route', v_page.route),
-    'seo', (
-      SELECT jsonb_build_object(
-               'title',         s.meta_title,
-               'description',   s.meta_description,
-               'keywords',      to_jsonb(s.meta_keywords),
-               'canonical',     s.canonical_url,
-               'ogTitle',       s.og_title,
-               'ogDescription', s.og_description,
-               'ogImage',       cms.media_json(s.og_image_media_id),
-               'robots',        s.robots
-             )
-        FROM cms.seo_metadata s WHERE s.page_id = v_page.id
-    ),
-    'sections', v_sections
-  );
-END;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('013_public_site_payload.sql');
-
-
--- ==========================================================================
--- MIGRATION 014_nav_tree.sql
--- ==========================================================================
--- ============================================================================
--- 014_nav_tree.sql — make the navigation tree editable, not just storable.
---
--- navigation_items has always had parent_id, and cms.nav_children recurses, so
--- a nested menu already renders — the seeded footer is two levels deep. What
--- was missing was the ability to *change* the shape:
---
---   1. cms.nav_item_update takes label, href, icon and new-tab. It cannot
---      re-parent, so an item could be born under a parent but never moved
---      under one afterwards.
---
---   2. cms.nav_item_reorder renumbered every row in the menu from 1..n,
---      ignoring depth — while nav_item_create numbers within a parent. With
---      two levels the two disagreed and siblings interleaved.
---
--- Re-parenting is a new function rather than a parameter on nav_item_update,
--- because NULL is a meaningful parent_id — it means "top level" — so an
--- optional argument could not tell "leave it where it is" from "move it to
--- the top". A separate verb has no such ambiguity.
--- ============================================================================
-
-SET search_path = cms, public;
-
--- ---------------------------------------------------------------------------
--- nav_item_move — re-parent one item
---
--- Guards, in order of how badly each would break the menu:
---
---   * A cycle. Making an item its own ancestor would hang nav_children in
---     infinite recursion the next time the public payload is built — every
---     marketing page down, from one dashboard drag.
---   * A different menu. The header's links cannot become the footer's.
---   * Itself as parent. 001 already has a CHECK for it; caught here too so
---     the editor gets a sentence rather than a constraint violation.
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.nav_item_move(p_id BIGINT, p_parent_id BIGINT)
-RETURNS cms.navigation_items
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row     cms.navigation_items;
-  v_menu_id BIGINT;
-  v_cursor  BIGINT;
-  v_guard   INTEGER := 0;
-  v_order   INTEGER;
-BEGIN
-  SELECT menu_id INTO v_menu_id FROM cms.navigation_items WHERE id = p_id;
-
-  IF v_menu_id IS NULL THEN
-    RAISE EXCEPTION 'Navigation item % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-
-  IF p_parent_id IS NOT NULL THEN
-    IF p_parent_id = p_id THEN
-      RAISE EXCEPTION 'A link cannot be inside itself'
-        USING ERRCODE = 'check_violation';
-    END IF;
-
-    IF NOT EXISTS (
-      SELECT 1 FROM cms.navigation_items
-       WHERE id = p_parent_id AND menu_id = v_menu_id
-    ) THEN
-      RAISE EXCEPTION 'The chosen parent is not in the same menu'
-        USING ERRCODE = 'foreign_key_violation';
-    END IF;
-
-    /* Walk up from the proposed parent. If we meet the item being moved, the
-       move would close a loop. The counter is a belt-and-braces stop in case
-       a cycle already exists in the data. */
-    v_cursor := p_parent_id;
-
-    WHILE v_cursor IS NOT NULL AND v_guard < 100 LOOP
-      IF v_cursor = p_id THEN
-        RAISE EXCEPTION 'That would put a link inside one of its own children'
-          USING ERRCODE = 'check_violation';
-      END IF;
-
-      SELECT parent_id INTO v_cursor FROM cms.navigation_items WHERE id = v_cursor;
-      v_guard := v_guard + 1;
-    END LOOP;
-  END IF;
-
-  /* Land at the end of the destination level, the same rule nav_item_create
-     follows, so a moved item does not silently jump to the front. */
-  SELECT coalesce(max(display_order), 0) + 1 INTO v_order
-    FROM cms.navigation_items
-   WHERE menu_id = v_menu_id AND parent_id IS NOT DISTINCT FROM p_parent_id AND id <> p_id;
-
-  UPDATE cms.navigation_items
-     SET parent_id = p_parent_id, display_order = v_order
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
--- ---------------------------------------------------------------------------
--- nav_item_reorder — one level at a time
---
--- Replaces 002's menu-wide version. p_parent_id NULL means the top level, so
--- the two-argument call the dashboard already makes keeps working and now
--- means what it looks like it means.
--- ---------------------------------------------------------------------------
-DROP FUNCTION IF EXISTS cms.nav_item_reorder(TEXT, BIGINT[]);
-
-CREATE OR REPLACE FUNCTION cms.nav_item_reorder(
-  p_menu_key  TEXT,
-  p_ids       BIGINT[],
-  p_parent_id BIGINT DEFAULT NULL
-)
-RETURNS SETOF cms.navigation_items
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_menu_id BIGINT;
-  v_actual  BIGINT;
-BEGIN
-  SELECT id INTO v_menu_id FROM cms.navigation_menus WHERE menu_key = btrim(p_menu_key);
-
-  IF v_menu_id IS NULL THEN
-    RAISE EXCEPTION 'Menu % not found', p_menu_key USING ERRCODE = 'no_data_found';
-  END IF;
-
-  -- Every id must be on this level of this menu.
-  IF EXISTS (
-    SELECT 1 FROM unnest(p_ids) AS t(id)
-     WHERE NOT EXISTS (
-       SELECT 1 FROM cms.navigation_items i
-        WHERE i.id = t.id
-          AND i.menu_id = v_menu_id
-          AND i.parent_id IS NOT DISTINCT FROM p_parent_id
-     )
-  ) THEN
-    RAISE EXCEPTION 'Reorder list contains a link that is not on this level of %', p_menu_key
-      USING ERRCODE = 'foreign_key_violation';
-  END IF;
-
-  -- …and the level must contain nothing else, or a row would keep a stale
-  -- position while its siblings were renumbered around it.
-  SELECT count(*) INTO v_actual
-    FROM cms.navigation_items
-   WHERE menu_id = v_menu_id AND parent_id IS NOT DISTINCT FROM p_parent_id;
-
-  IF v_actual <> coalesce(array_length(p_ids, 1), 0) THEN
-    RAISE EXCEPTION 'Reorder list has % of the % links on this level',
-      coalesce(array_length(p_ids, 1), 0), v_actual
-      USING ERRCODE = 'foreign_key_violation';
-  END IF;
-
-  UPDATE cms.navigation_items i
-     SET display_order = t.position
-    FROM (SELECT id, ordinality::INTEGER AS position
-            FROM unnest(p_ids) WITH ORDINALITY AS u(id, ordinality)) AS t
-   WHERE i.id = t.id;
-
-  RETURN QUERY
-    SELECT * FROM cms.navigation_items
-     WHERE menu_id = v_menu_id AND parent_id IS NOT DISTINCT FROM p_parent_id
-     ORDER BY display_order, id;
-END;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('014_nav_tree.sql');
-
-
--- ==========================================================================
--- MIGRATION 015_footer_headings.sql
--- ==========================================================================
--- ============================================================================
--- 015_footer_headings.sql — the footer's two hardcoded headings.
---
--- Everything else the footer renders is already editable: the address, phone
--- and e-mail are in site_settings; the link columns are navigation_menus; the
--- index letters, keyword chips and legal blocks have had their own tables
--- since 003. Two strings were still literals in Footer.tsx — "Connect with
--- us" over the social icons and "Stocks" over the A-Z — so those two were the
--- only things on the fold an editor could not change.
---
--- They go in site_settings rather than a new table, following the precedent
--- search_placeholder already set: a handful of site-wide interface strings,
--- one row, one screen. A table per string would be worse.
--- ============================================================================
-
-SET search_path = cms, public;
-
-ALTER TABLE cms.site_settings
-  ADD COLUMN IF NOT EXISTS connect_label TEXT NOT NULL DEFAULT '';
-
-ALTER TABLE cms.site_settings
-  ADD COLUMN IF NOT EXISTS stocks_heading TEXT NOT NULL DEFAULT '';
-
--- Seed the values the footer renders today, so applying this migration on its
--- own changes nothing on the page.
-UPDATE cms.site_settings
-   SET connect_label  = coalesce(nullif(connect_label, ''),  'Connect with us'),
-       stocks_heading = coalesce(nullif(stocks_heading, ''), 'Stocks')
- WHERE id;
-
--- The parameter list grows, which CREATE OR REPLACE cannot do without
--- creating a second overload that an eight-argument call would then be
--- ambiguous between. Dropped and rebuilt instead.
-DROP FUNCTION IF EXISTS cms.site_settings_update(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT);
-
-CREATE OR REPLACE FUNCTION cms.site_settings_update(
-  p_brand_name           TEXT,
-  p_legal_name           TEXT,
-  p_address              TEXT,
-  p_phone                TEXT,
-  p_email                TEXT,
-  p_search_placeholder   TEXT,
-  p_logo_media_id        BIGINT DEFAULT NULL,
-  p_footer_logo_media_id BIGINT DEFAULT NULL,
-  p_connect_label        TEXT   DEFAULT NULL,
-  p_stocks_heading       TEXT   DEFAULT NULL
-)
-RETURNS cms.site_settings
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_row cms.site_settings;
-BEGIN
-  INSERT INTO cms.site_settings (
-    id, brand_name, legal_name, address, phone, email, search_placeholder,
-    logo_media_id, footer_logo_media_id, connect_label, stocks_heading
-  )
-  VALUES (
-    TRUE, btrim(p_brand_name), btrim(p_legal_name), coalesce(p_address, ''),
-    coalesce(p_phone, ''), coalesce(p_email, ''), coalesce(p_search_placeholder, ''),
-    p_logo_media_id, p_footer_logo_media_id,
-    coalesce(p_connect_label, ''), coalesce(p_stocks_heading, '')
-  )
-  ON CONFLICT (id) DO UPDATE
-     SET brand_name           = EXCLUDED.brand_name,
-         legal_name           = EXCLUDED.legal_name,
-         address              = EXCLUDED.address,
-         phone                = EXCLUDED.phone,
-         email                = EXCLUDED.email,
-         search_placeholder   = EXCLUDED.search_placeholder,
-         logo_media_id        = EXCLUDED.logo_media_id,
-         footer_logo_media_id = EXCLUDED.footer_logo_media_id,
-         connect_label        = EXCLUDED.connect_label,
-         stocks_heading       = EXCLUDED.stocks_heading
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
--- The public payload carries them too, or the site would still have to
--- hardcode the strings it is now being told.
-CREATE OR REPLACE FUNCTION cms.site_settings_json()
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT jsonb_build_object(
-           'brandName',         g.brand_name,
-           'legalName',         g.legal_name,
-           'address',           g.address,
-           'phone',             g.phone,
-           'email',             g.email,
-           'searchPlaceholder', g.search_placeholder,
-           'connectLabel',      g.connect_label,
-           'stocksHeading',     g.stocks_heading,
-           'logo',              cms.media_json(g.logo_media_id),
-           'footerLogo',        cms.media_json(g.footer_logo_media_id)
-         )
-    FROM cms.site_settings g
-   WHERE g.id;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('015_footer_headings.sql');
-
-
--- ==========================================================================
--- MIGRATION 016_api_routine_boundary.sql
--- ==========================================================================
--- ============================================================================
--- 016_api_routine_boundary.sql — the stored routines become the only door.
---
--- The Go service (cms-backend) reaches the database through a dedicated role,
--- sbi_cms_api, that can EXECUTE routines and do nothing else: no SELECT, no
--- INSERT, no UPDATE, no DELETE on any table. For that to work, the routines
--- have to run with their owner's rights rather than the caller's, so every
--- routine in the cms schema is made SECURITY DEFINER.
---
--- Two things make SECURITY DEFINER safe here rather than a privilege hole:
---
---   * search_path is pinned on each routine. A definer routine that inherits
---     the caller's search_path can be made to resolve a name to an object the
---     caller planted; pinning it removes that.
---   * EXECUTE is revoked from PUBLIC and granted by name. A new routine is
---     therefore unreachable until someone decides it should be reachable.
---
--- The role itself is created by db/setup.sql (it needs CREATEROLE, which the
--- application owner deliberately lacks). If the role does not exist yet, the
--- grants at the end are skipped with a NOTICE and db/grant-api-role.sql applies
--- them once it does.
---
--- Idempotent: ALTER and REVOKE can be repeated, and nothing here drops data.
--- ============================================================================
-
-SET search_path = cms, public;
-
-DO $boundary$
-DECLARE
-  r RECORD;
-BEGIN
-  FOR r IN
-    SELECT p.oid::regprocedure AS sig
-      FROM pg_proc p
-      JOIN pg_namespace n ON n.oid = p.pronamespace
-     WHERE n.nspname = 'cms'
-       AND p.prokind = 'f'
-       -- Routines installed by an extension belong to it, not to us.
-       AND NOT EXISTS (
-         SELECT 1 FROM pg_depend d
-          WHERE d.objid = p.oid AND d.deptype = 'e'
-       )
-  LOOP
-    EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = cms, public', r.sig);
-    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', r.sig);
-  END LOOP;
-END
-$boundary$;
-
--- Routines created from now on are not executable by PUBLIC either.
-ALTER DEFAULT PRIVILEGES IN SCHEMA cms REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
-
--- Grants to the API role, if it exists yet ------------------------------------
-DO $grants$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sbi_cms_api') THEN
-    GRANT USAGE ON SCHEMA cms TO sbi_cms_api;
-    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA cms TO sbi_cms_api;
-    ALTER DEFAULT PRIVILEGES IN SCHEMA cms GRANT EXECUTE ON FUNCTIONS TO sbi_cms_api;
-    -- Belt and braces: the role must not read or write tables directly.
-    REVOKE ALL ON ALL TABLES IN SCHEMA cms FROM sbi_cms_api;
-    REVOKE ALL ON ALL SEQUENCES IN SCHEMA cms FROM sbi_cms_api;
-  ELSE
-    RAISE NOTICE 'Role sbi_cms_api does not exist yet; run db/setup.sql, then db/grant-api-role.sql.';
-  END IF;
-END
-$grants$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('016_api_routine_boundary.sql');
-
-
--- ==========================================================================
--- MIGRATION 017_content_tables.sql
--- ==========================================================================
--- ============================================================================
--- 017_content_tables.sql — generic content for the inner pages.
---
--- The home folds each have their own tables because their shapes differ and
--- were designed one at a time. About, Leadership and Sector are ~20 more
--- entities; giving each a table and seven routines would be ~140 functions
--- that differ only in column names. Two tables carry them instead:
---
---   content_blocks  one JSON object per section — the section's own fields
---                   (title, labels, button text …)
---   content_items   rows of a named collection inside a section — the list
---                   entries (a value card, an award, a leader …)
---
--- Fields live in `data`. That does NOT make them unvalidated: the field list,
--- kinds, limits and required flags for every section are in the registry the
--- Go API validates against, so nothing reaches `data` that a screen could not
--- have produced. The database still enforces what it can — `data` is a JSON
--- object, bounded in size, and the parent section exists.
---
--- Media is referenced by id under a key ending `_media` (e.g. `photo_media`).
--- The public payload swaps those ids for {url, alt, width, height}, and
--- cms.media_usage reports them, so an image used here cannot be deleted from
--- the library out from under a page.
--- ============================================================================
-
-SET search_path = cms, public;
-
-CREATE TABLE IF NOT EXISTS cms.content_blocks (
-  id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  section_id BIGINT NOT NULL UNIQUE REFERENCES cms.page_sections (id) ON DELETE CASCADE,
-  data       JSONB  NOT NULL DEFAULT '{}'::jsonb
-             CONSTRAINT content_blocks_data_object CHECK (jsonb_typeof(data) = 'object'),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-DROP TRIGGER IF EXISTS content_blocks_touch ON cms.content_blocks;
-CREATE TRIGGER content_blocks_touch BEFORE UPDATE ON cms.content_blocks
-  FOR EACH ROW EXECUTE FUNCTION cms.touch_updated_at();
-
-CREATE TABLE IF NOT EXISTS cms.content_items (
-  id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  section_id    BIGINT NOT NULL REFERENCES cms.page_sections (id) ON DELETE CASCADE,
-  /* The registry's collection key: 'values', 'awards', 'leaders' … */
-  collection    TEXT   NOT NULL CONSTRAINT content_items_collection_shape CHECK (collection ~ '^[a-z][a-z0-9-]*$'),
-  /* A stable handle the site can look a row up by (a slug, 'board', 'nse') —
-     reordering must never change what an editor's row means. Optional. */
-  item_key      TEXT   CONSTRAINT content_items_key_shape CHECK (item_key IS NULL OR item_key ~ '^[a-z0-9][a-z0-9-]*$'),
-  data          JSONB  NOT NULL DEFAULT '{}'::jsonb
-                CONSTRAINT content_items_data_object CHECK (jsonb_typeof(data) = 'object'),
-  display_order INTEGER NOT NULL DEFAULT 0,
-  is_active     BOOLEAN NOT NULL DEFAULT TRUE,
-  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS content_items_section_collection_order_idx
-  ON cms.content_items (section_id, collection, display_order);
-
-/* A key identifies a row inside its collection. NULL keys are not compared. */
-CREATE UNIQUE INDEX IF NOT EXISTS content_items_key_unique
-  ON cms.content_items (section_id, collection, item_key)
-  WHERE item_key IS NOT NULL;
-
-DROP TRIGGER IF EXISTS content_items_touch ON cms.content_items;
-CREATE TRIGGER content_items_touch BEFORE UPDATE ON cms.content_items
-  FOR EACH ROW EXECUTE FUNCTION cms.touch_updated_at();
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('017_content_tables.sql');
-
-
--- ==========================================================================
--- MIGRATION 018_content_functions.sql
--- ==========================================================================
--- ============================================================================
--- 018_content_functions.sql — the only door to content_blocks / content_items.
---
--- Same boundary as every other routine: SECURITY DEFINER with a pinned
--- search_path (016 does not reach routines created after it, so each one says
--- so itself), no dynamic SQL built from input, and sizes bounded.
--- ============================================================================
-
-SET search_path = cms, public;
-
-/* One page's content fits in a few KB; 200 KB is a runaway paste, not content. */
-CREATE OR REPLACE FUNCTION cms.content_check_data(p_data JSONB)
-RETURNS JSONB
-LANGUAGE plpgsql
-IMMUTABLE
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-BEGIN
-  IF p_data IS NULL OR jsonb_typeof(p_data) <> 'object' THEN
-    RAISE EXCEPTION 'Content data must be a JSON object' USING ERRCODE = 'invalid_parameter_value';
-  END IF;
-  IF pg_column_size(p_data) > 204800 THEN
-    RAISE EXCEPTION 'Content data is too large' USING ERRCODE = 'program_limit_exceeded';
-  END IF;
-  RETURN p_data;
-END;
-$$;
-
--- --------------------------------------------------------------------------
--- block (one per section)
--- --------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.content_block_get(p_page_slug TEXT, p_section_key TEXT)
-RETURNS TABLE (section_id BIGINT, data JSONB)
-LANGUAGE sql
-STABLE
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-  SELECT s.id, coalesce(b.data, '{}'::jsonb)
-    FROM cms.page_sections s
-    JOIN cms.pages p ON p.id = s.page_id
-    LEFT JOIN cms.content_blocks b ON b.section_id = s.id
-   WHERE p.slug = btrim(p_page_slug) AND s.section_key = btrim(p_section_key);
-$$;
-
-CREATE OR REPLACE FUNCTION cms.content_block_update(p_page_slug TEXT, p_section_key TEXT, p_data JSONB)
-RETURNS TABLE (section_id BIGINT, data JSONB)
-LANGUAGE plpgsql
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-#variable_conflict use_column
-DECLARE
-  v_section BIGINT := cms.section_id_for(p_page_slug, p_section_key);
-BEGIN
-  IF v_section IS NULL THEN
-    RAISE EXCEPTION 'Section % does not exist on page %', p_section_key, p_page_slug
-      USING ERRCODE = 'no_data_found';
-  END IF;
-
-  INSERT INTO cms.content_blocks (section_id, data)
-  VALUES (v_section, cms.content_check_data(p_data))
-  ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
-
-  RETURN QUERY SELECT b.section_id, b.data FROM cms.content_blocks b WHERE b.section_id = v_section;
-END;
-$$;
-
--- --------------------------------------------------------------------------
--- items
--- --------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.content_item_list(
-  p_section_id  BIGINT,
-  p_collection  TEXT,
-  p_only_active BOOLEAN DEFAULT FALSE
-)
-RETURNS SETOF cms.content_items
-LANGUAGE sql
-STABLE
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-  SELECT *
-    FROM cms.content_items
-   WHERE section_id = p_section_id
-     AND collection = p_collection
-     AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.content_item_get(p_id BIGINT)
-RETURNS SETOF cms.content_items
-LANGUAGE sql
-STABLE
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-  SELECT * FROM cms.content_items WHERE id = p_id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.content_item_create(
-  p_section_id    BIGINT,
-  p_collection    TEXT,
-  p_item_key      TEXT,
-  p_data          JSONB,
-  p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.content_items
-LANGUAGE plpgsql
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-DECLARE
-  v_row cms.content_items;
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM cms.page_sections WHERE id = p_section_id) THEN
-    RAISE EXCEPTION 'Section % does not exist', p_section_id USING ERRCODE = 'foreign_key_violation';
-  END IF;
-
-  INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
-  VALUES (
-    p_section_id,
-    btrim(p_collection),
-    nullif(btrim(coalesce(p_item_key, '')), ''),
-    cms.content_check_data(p_data),
-    coalesce(
-      p_display_order,
-      (SELECT coalesce(max(display_order), 0) + 1
-         FROM cms.content_items
-        WHERE section_id = p_section_id AND collection = btrim(p_collection))
-    )
-  )
-  RETURNING * INTO v_row;
-
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.content_item_update(p_id BIGINT, p_item_key TEXT, p_data JSONB)
-RETURNS cms.content_items
-LANGUAGE plpgsql
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-DECLARE
-  v_row cms.content_items;
-BEGIN
-  UPDATE cms.content_items
-     SET item_key = nullif(btrim(coalesce(p_item_key, '')), ''),
-         data     = cms.content_check_data(p_data)
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Content item % does not exist', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.content_item_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-BEGIN
-  DELETE FROM cms.content_items WHERE id = p_id;
-  RETURN FOUND;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.content_item_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.content_items
-LANGUAGE plpgsql
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-DECLARE
-  v_row cms.content_items;
-BEGIN
-  UPDATE cms.content_items SET is_active = coalesce(p_is_active, FALSE)
-   WHERE id = p_id
-  RETURNING * INTO v_row;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Content item % does not exist', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-/* Same contract as cms.reorder_rows, scoped to one collection of one section:
-   the list must be exactly the collection's current id set, so a stale
-   dashboard cannot renumber half of it. */
-CREATE OR REPLACE FUNCTION cms.content_item_reorder(
-  p_section_id BIGINT,
-  p_collection TEXT,
-  p_ids        BIGINT[]
-)
-RETURNS SETOF cms.content_items
-LANGUAGE plpgsql
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-DECLARE
-  v_expected BIGINT;
-  v_given    BIGINT;
-BEGIN
-  IF p_ids IS NOT NULL AND array_length(p_ids, 1) IS NOT NULL THEN
-    IF EXISTS (SELECT 1 FROM unnest(p_ids) AS t(id) GROUP BY t.id HAVING count(*) > 1) THEN
-      RAISE EXCEPTION 'Reorder list contains the same id twice' USING ERRCODE = 'unique_violation';
-    END IF;
-
-    SELECT count(*) INTO v_expected FROM cms.content_items
-     WHERE section_id = p_section_id AND collection = p_collection;
-    SELECT count(*) INTO v_given FROM cms.content_items
-     WHERE section_id = p_section_id AND collection = p_collection AND id = ANY (p_ids);
-
-    IF v_given <> array_length(p_ids, 1) THEN
-      RAISE EXCEPTION 'Reorder list contains a row that does not belong to this collection'
-        USING ERRCODE = 'foreign_key_violation';
-    END IF;
-    IF v_expected <> array_length(p_ids, 1) THEN
-      RAISE EXCEPTION 'Reorder list is incomplete: the collection has % rows, % were given',
-        v_expected, array_length(p_ids, 1) USING ERRCODE = 'cardinality_violation';
-    END IF;
-
-    UPDATE cms.content_items AS r SET display_order = t.position
-      FROM (SELECT id, ordinality::INTEGER AS position
-              FROM unnest(p_ids) WITH ORDINALITY AS u(id, ordinality)) AS t
-     WHERE r.id = t.id;
-  END IF;
-
-  RETURN QUERY SELECT * FROM cms.content_item_list(p_section_id, p_collection, FALSE);
-END;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('018_content_functions.sql');
-
-
--- ==========================================================================
--- MIGRATION 019_content_payload.sql
--- ==========================================================================
--- ============================================================================
--- 019_content_payload.sql — content_blocks/content_items in the public payload.
---
--- section_items_json (007) is a branch per home fold, keyed by section key. It
--- is not rewritten here: it is renamed, and a thin wrapper of the same name
--- calls it and adds a `content` member for any section that has content rows.
--- Home folds have none, so their payload is byte-for-byte what it was; a
--- shared fold (faq, app-promo, sticky-nudge, research) placed on an inner page
--- is served by the legacy branch, because its rows are in the old tables.
--- ============================================================================
-
-SET search_path = cms, public;
-
--- --------------------------------------------------------------------------
--- resolve_media — swap `<name>_media` ids for media objects
---
---   {"photo_media": 12, "title": "x"}  →  {"photo": {url, alt, …}, "title": "x"}
---
--- One level deep, which is as deep as the registry nests (a field is a scalar,
--- a list of strings, or a media id). An id that no longer resolves — deleted,
--- or an inactive asset — yields null, which the site treats as "use the
--- built-in image".
--- --------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.resolve_media(p_data JSONB)
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-  SELECT coalesce(
-           jsonb_object_agg(
-             CASE WHEN right(e.key, 6) = '_media' THEN left(e.key, length(e.key) - 6) ELSE e.key END,
-             CASE
-               WHEN right(e.key, 6) = '_media' THEN
-                 CASE
-                   WHEN (e.value #>> '{}') ~ '^[0-9]+$' THEN cms.media_json((e.value #>> '{}')::BIGINT)
-                   ELSE 'null'::jsonb
-                 END
-               ELSE e.value
-             END),
-           '{}'::jsonb)
-    FROM jsonb_each(coalesce(p_data, '{}'::jsonb)) AS e;
-$$;
-
--- --------------------------------------------------------------------------
--- content_json — one section's block and active collections
--- --------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.content_json(p_section_id BIGINT)
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-  SELECT jsonb_build_object(
-           'block', coalesce((
-             SELECT cms.resolve_media(b.data) FROM cms.content_blocks b WHERE b.section_id = p_section_id
-           ), '{}'::jsonb),
-           'collections', coalesce((
-             SELECT jsonb_object_agg(c.collection, c.rows)
-               FROM (
-                 SELECT i.collection,
-                        jsonb_agg(
-                          jsonb_build_object('id', i.id, 'key', i.item_key) || cms.resolve_media(i.data)
-                          ORDER BY i.display_order, i.id
-                        ) AS rows
-                   FROM cms.content_items i
-                  WHERE i.section_id = p_section_id AND i.is_active
-                  GROUP BY i.collection
-               ) AS c
-           ), '{}'::jsonb)
-         );
-$$;
-
--- --------------------------------------------------------------------------
--- the wrapper
--- --------------------------------------------------------------------------
-ALTER FUNCTION cms.section_items_json(BIGINT, TEXT) RENAME TO section_items_json_legacy;
-
-CREATE OR REPLACE FUNCTION cms.section_items_json(p_section_id BIGINT, p_section_key TEXT)
-RETURNS JSONB
-LANGUAGE plpgsql
-STABLE
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-DECLARE
-  v JSONB := cms.section_items_json_legacy(p_section_id, p_section_key);
-BEGIN
-  IF EXISTS (SELECT 1 FROM cms.content_blocks WHERE section_id = p_section_id)
-     OR EXISTS (SELECT 1 FROM cms.content_items WHERE section_id = p_section_id) THEN
-    v := v || jsonb_build_object('content', cms.content_json(p_section_id));
-  END IF;
-  RETURN v;
-END;
-$$;
-
--- --------------------------------------------------------------------------
--- media_usage — content_blocks / content_items count as usage
---
--- Re-issued from 009 with one more clause. Without it, deleting a photo from
--- the library would succeed while a leader or an award still points at it.
--- --------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.media_usage(p_id BIGINT)
-RETURNS TABLE (
-  location TEXT,
-  uses     BIGINT
-)
-LANGUAGE sql
-STABLE
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-  SELECT * FROM (
-    SELECT 'Site settings'::TEXT, count(*) FROM cms.site_settings
-     WHERE logo_media_id = p_id OR footer_logo_media_id = p_id
-    UNION ALL
-    SELECT 'SEO — Open Graph image', count(*) FROM cms.seo_metadata
-     WHERE og_image_media_id = p_id
-    UNION ALL
-    SELECT 'Navigation icons', count(*) FROM cms.navigation_items
-     WHERE icon_media_id = p_id
-    UNION ALL
-    SELECT 'Hero mockup', count(*) FROM cms.hero_sections WHERE mockup_media_id = p_id
-    UNION ALL
-    SELECT 'Hero KPI icons', count(*) FROM cms.hero_kpis WHERE icon_media_id = p_id
-    UNION ALL
-    SELECT 'Section images and backgrounds', count(*) FROM cms.section_blocks
-     WHERE image_media_id = p_id OR image_mobile_media_id = p_id
-        OR background_media_id = p_id OR background_mobile_media_id = p_id
-    UNION ALL
-    SELECT 'Statistics icons', count(*) FROM cms.stat_items WHERE icon_media_id = p_id
-    UNION ALL
-    SELECT 'Bento card artwork', count(*) FROM cms.bento_cards
-     WHERE art_media_id = p_id OR art_secondary_media_id = p_id
-    UNION ALL
-    SELECT 'Offering card artwork', count(*) FROM cms.offering_cards
-     WHERE art_media_id = p_id OR art_mobile_media_id = p_id
-    UNION ALL
-    SELECT 'Purpose card artwork', count(*) FROM cms.purpose_cards WHERE art_media_id = p_id
-    UNION ALL
-    SELECT 'Platform panels', count(*) FROM cms.platform_panels WHERE media_id = p_id
-    UNION ALL
-    SELECT 'Research covers', count(*) FROM cms.research_reports WHERE cover_media_id = p_id
-    UNION ALL
-    SELECT 'News images', count(*) FROM cms.news_items WHERE image_media_id = p_id
-    UNION ALL
-    SELECT 'Lesson thumbnails', count(*) FROM cms.lessons WHERE thumbnail_media_id = p_id
-    UNION ALL
-    SELECT 'Pricing plan icons', count(*) FROM cms.pricing_plans WHERE icon_media_id = p_id
-    UNION ALL
-    SELECT 'Promotional banners', count(*) FROM cms.promo_banners
-     WHERE image_media_id = p_id OR image_mobile_media_id = p_id
-    UNION ALL
-    SELECT 'Inner-page content images', count(*)
-      FROM (
-        SELECT data FROM cms.content_blocks
-        UNION ALL
-        SELECT data FROM cms.content_items
-      ) AS c
-     WHERE EXISTS (
-       SELECT 1 FROM jsonb_each(c.data) AS e
-        WHERE right(e.key, 6) = '_media' AND (e.value #>> '{}') = p_id::TEXT
-     )
-  ) AS usage(location, uses)
-   WHERE usage.uses > 0
-   ORDER BY usage.uses DESC, usage.location;
-$$;
-
--- --------------------------------------------------------------------------
--- the 016 boundary, re-applied to what this migration created
--- --------------------------------------------------------------------------
-DO $boundary$
-DECLARE
-  r RECORD;
-BEGIN
-  FOR r IN
-    SELECT p.oid::regprocedure AS sig
-      FROM pg_proc p
-      JOIN pg_namespace n ON n.oid = p.pronamespace
-     WHERE n.nspname = 'cms'
-       AND p.prokind = 'f'
-       AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
-  LOOP
-    EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = cms, public', r.sig);
-    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', r.sig);
-  END LOOP;
-END
-$boundary$;
-
-DO $grants$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sbi_cms_api') THEN
-    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA cms TO sbi_cms_api;
-    REVOKE ALL ON ALL TABLES IN SCHEMA cms FROM sbi_cms_api;
-  END IF;
-END
-$grants$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('019_content_payload.sql');
-
-
--- ==========================================================================
--- MIGRATION 020_seo_files.sql
--- ==========================================================================
--- ============================================================================
--- 020_seo_files.sql — uploaded XML files for search engines.
---
--- sitemap.xml, and any other .xml an editor needs to publish (a sitemap index,
--- an image or news sitemap, a feed). The file is stored as text: it is
--- validated as well-formed XML by cms-backend before it reaches here, and the
--- public site serves it back byte for byte.
---
--- Same boundary as the rest of the schema: cms-backend reaches this table only
--- through the four routines below (SECURITY DEFINER, search_path pinned,
--- EXECUTE granted to sbi_cms_api by name).
--- ============================================================================
-
-SET search_path = cms, public;
-
-CREATE TABLE IF NOT EXISTS cms.seo_files (
-  id          BIGSERIAL PRIMARY KEY,
-  file_name   TEXT        NOT NULL UNIQUE,
-  content     TEXT        NOT NULL,
-  size_bytes  INTEGER     NOT NULL,
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT seo_files_name_chk CHECK (file_name ~ '^[a-z0-9][a-z0-9._-]{0,98}\.xml$')
-);
-
--- List: everything except the body, which can be megabytes.
-CREATE OR REPLACE FUNCTION cms.seo_file_list()
-RETURNS TABLE (id BIGINT, file_name TEXT, size_bytes INTEGER, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ)
-LANGUAGE sql STABLE
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-  SELECT f.id, f.file_name, f.size_bytes, f.created_at, f.updated_at
-    FROM cms.seo_files f
-   ORDER BY f.file_name;
-$$;
-
--- Get: one file with its body (the dashboard preview and the public site).
-CREATE OR REPLACE FUNCTION cms.seo_file_get(p_file_name TEXT)
-RETURNS TABLE (id BIGINT, file_name TEXT, content TEXT, size_bytes INTEGER, updated_at TIMESTAMPTZ)
-LANGUAGE sql STABLE
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-  SELECT f.id, f.file_name, f.content, f.size_bytes, f.updated_at
-    FROM cms.seo_files f
-   WHERE f.file_name = p_file_name;
-$$;
-
--- Upsert: uploading a name that exists replaces it.
-CREATE OR REPLACE FUNCTION cms.seo_file_upsert(p_file_name TEXT, p_content TEXT)
-RETURNS TABLE (id BIGINT, file_name TEXT, size_bytes INTEGER, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ)
-LANGUAGE sql
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-  INSERT INTO cms.seo_files AS f (file_name, content, size_bytes)
-  VALUES (p_file_name, p_content, octet_length(p_content))
-  ON CONFLICT (file_name) DO UPDATE
-     SET content = EXCLUDED.content,
-         size_bytes = EXCLUDED.size_bytes,
-         updated_at = now()
-  RETURNING f.id, f.file_name, f.size_bytes, f.created_at, f.updated_at;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.seo_file_delete(p_file_name TEXT)
-RETURNS TABLE (deleted BOOLEAN)
-LANGUAGE sql
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-  WITH d AS (DELETE FROM cms.seo_files WHERE file_name = p_file_name RETURNING 1)
-  SELECT EXISTS (SELECT 1 FROM d);
-$$;
-
-REVOKE ALL ON FUNCTION cms.seo_file_list() FROM PUBLIC;
-REVOKE ALL ON FUNCTION cms.seo_file_get(TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION cms.seo_file_upsert(TEXT, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION cms.seo_file_delete(TEXT) FROM PUBLIC;
-
-DO $grants$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sbi_cms_api') THEN
-    GRANT EXECUTE ON FUNCTION cms.seo_file_list() TO sbi_cms_api;
-    GRANT EXECUTE ON FUNCTION cms.seo_file_get(TEXT) TO sbi_cms_api;
-    GRANT EXECUTE ON FUNCTION cms.seo_file_upsert(TEXT, TEXT) TO sbi_cms_api;
-    GRANT EXECUTE ON FUNCTION cms.seo_file_delete(TEXT) TO sbi_cms_api;
-  END IF;
-END
-$grants$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('020_seo_files.sql');
-
-
--- ==========================================================================
--- MIGRATION 021_brd_sprint1.sql
--- ==========================================================================
--- ============================================================================
--- 021_brd_sprint1.sql — Sprint 1 BRD: what the CMS stores and enforces.
---
---   Explore our world      4 cards on the page, never fewer
---   Fund It / Purpose      "open link in a new window"
---   Analysis you can trust report date set automatically
---   Daily Market Digest    list order is the ranking; first story is the large card
---   Stop Scrolling         one shared copy (the home page's) on every page
---
--- New function parameters are appended with defaults, because the seeds call
--- these routines positionally.
--- ============================================================================
-
-SET search_path = cms, public;
-
--- --------------------------------------------------------------------------
--- Explore our world: hiding or deleting may not leave fewer than 4 showing.
--- More than 4 may be active — that is how a card is swapped in without ever
--- dropping to 3 — and the payload takes the first 4 in order.
--- --------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.bento_keep_four(p_id BIGINT)
-RETURNS VOID
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  v_card cms.bento_cards;
-BEGIN
-  SELECT * INTO v_card FROM cms.bento_cards WHERE id = p_id;
-  IF NOT FOUND OR NOT v_card.is_active THEN
-    RETURN;
-  END IF;
-
-  -- Serialises two editors hiding different cards at the same moment.
-  PERFORM 1 FROM cms.page_sections WHERE id = v_card.section_id FOR UPDATE;
-
-  IF (SELECT count(*) FROM cms.bento_cards
-       WHERE section_id = v_card.section_id AND is_active) <= 4 THEN
-    RAISE EXCEPTION 'The page always shows 4 cards. Show another card first, then hide or delete this one.'
-      USING ERRCODE = 'restrict_violation';
-  END IF;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.bento_card_set_active(p_id BIGINT, p_is_active BOOLEAN)
-RETURNS cms.bento_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.bento_cards;
-BEGIN
-  IF NOT coalesce(p_is_active, FALSE) THEN
-    PERFORM cms.bento_keep_four(p_id);
-  END IF;
-  UPDATE cms.bento_cards SET is_active = p_is_active WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Bento card % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.bento_card_delete(p_id BIGINT)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.bento_keep_four(p_id);
-  DELETE FROM cms.bento_cards WHERE id = p_id;
-  RETURN FOUND;
-END;
-$$;
-
--- --------------------------------------------------------------------------
--- Open link in a new window
--- --------------------------------------------------------------------------
-ALTER TABLE cms.purpose_cards  ADD COLUMN IF NOT EXISTS cta_new_tab BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE cms.offering_cards ADD COLUMN IF NOT EXISTS cta_new_tab BOOLEAN NOT NULL DEFAULT FALSE;
-
--- The old signatures go, or a call that relies on defaults would match both.
-DROP FUNCTION IF EXISTS cms.purpose_card_create(BIGINT, TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, INTEGER);
-DROP FUNCTION IF EXISTS cms.purpose_card_update(BIGINT, TEXT, TEXT, TEXT, TEXT, BIGINT);
-DROP FUNCTION IF EXISTS cms.offering_create(BIGINT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, BIGINT, BIGINT, INTEGER);
-DROP FUNCTION IF EXISTS cms.offering_update(BIGINT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, BIGINT, BIGINT);
-
-CREATE OR REPLACE FUNCTION cms.purpose_card_create(
-  p_section_id    BIGINT,
-  p_slug          TEXT,
-  p_title         TEXT,
-  p_lede          TEXT    DEFAULT '',
-  p_cta_label     TEXT    DEFAULT '',
-  p_cta_href      TEXT    DEFAULT NULL,
-  p_art_media_id  BIGINT  DEFAULT NULL,
-  p_display_order INTEGER DEFAULT NULL,
-  p_cta_new_tab   BOOLEAN DEFAULT FALSE
-)
-RETURNS cms.purpose_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.purpose_cards;
-BEGIN
-  INSERT INTO cms.purpose_cards (section_id, slug, title, lede, cta_label, cta_href, art_media_id, display_order, cta_new_tab)
-  VALUES (
-    p_section_id, btrim(p_slug), btrim(p_title), coalesce(p_lede, ''),
-    coalesce(p_cta_label, ''), nullif(btrim(coalesce(p_cta_href, '')), ''), p_art_media_id,
-    coalesce(p_display_order,
-             (SELECT coalesce(max(display_order), 0) + 1
-                FROM cms.purpose_cards WHERE section_id = p_section_id)),
-    coalesce(p_cta_new_tab, FALSE)
-  )
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.purpose_card_update(
-  p_id           BIGINT,
-  p_title        TEXT,
-  p_lede         TEXT    DEFAULT '',
-  p_cta_label    TEXT    DEFAULT '',
-  p_cta_href     TEXT    DEFAULT NULL,
-  p_art_media_id BIGINT  DEFAULT NULL,
-  p_cta_new_tab  BOOLEAN DEFAULT FALSE
-)
-RETURNS cms.purpose_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.purpose_cards;
-BEGIN
-  UPDATE cms.purpose_cards
-     SET title = btrim(p_title), lede = coalesce(p_lede, ''),
-         cta_label = coalesce(p_cta_label, ''),
-         cta_href = nullif(btrim(coalesce(p_cta_href, '')), ''),
-         art_media_id = p_art_media_id,
-         cta_new_tab = coalesce(p_cta_new_tab, FALSE)
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Purpose card % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.offering_create(
-  p_tab_id              BIGINT,
-  p_slug                TEXT,
-  p_title               TEXT,
-  p_lede                TEXT    DEFAULT '',
-  p_highlight_lead      TEXT    DEFAULT '',
-  p_highlight           TEXT    DEFAULT '',
-  p_cta_label           TEXT    DEFAULT '',
-  p_cta_label_mobile    TEXT    DEFAULT '',
-  p_cta_href            TEXT    DEFAULT NULL,
-  p_mobile_order        INTEGER DEFAULT 0,
-  p_art_media_id        BIGINT  DEFAULT NULL,
-  p_art_mobile_media_id BIGINT  DEFAULT NULL,
-  p_display_order       INTEGER DEFAULT NULL,
-  p_cta_new_tab         BOOLEAN DEFAULT FALSE
-)
-RETURNS cms.offering_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.offering_cards;
-BEGIN
-  INSERT INTO cms.offering_cards (
-    tab_id, slug, title, lede, highlight_lead, highlight,
-    cta_label, cta_label_mobile, cta_href, mobile_order,
-    art_media_id, art_mobile_media_id, display_order, cta_new_tab
-  )
-  VALUES (
-    p_tab_id, btrim(p_slug), btrim(p_title), coalesce(p_lede, ''),
-    coalesce(p_highlight_lead, ''), coalesce(p_highlight, ''),
-    coalesce(p_cta_label, ''), coalesce(p_cta_label_mobile, ''),
-    nullif(btrim(coalesce(p_cta_href, '')), ''), coalesce(p_mobile_order, 0),
-    p_art_media_id, p_art_mobile_media_id,
-    coalesce(p_display_order,
-             (SELECT coalesce(max(display_order), 0) + 1
-                FROM cms.offering_cards WHERE tab_id = p_tab_id)),
-    coalesce(p_cta_new_tab, FALSE)
-  )
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.offering_update(
-  p_id                  BIGINT,
-  p_title               TEXT,
-  p_lede                TEXT    DEFAULT '',
-  p_highlight_lead      TEXT    DEFAULT '',
-  p_highlight           TEXT    DEFAULT '',
-  p_cta_label           TEXT    DEFAULT '',
-  p_cta_label_mobile    TEXT    DEFAULT '',
-  p_cta_href            TEXT    DEFAULT NULL,
-  p_mobile_order        INTEGER DEFAULT 0,
-  p_art_media_id        BIGINT  DEFAULT NULL,
-  p_art_mobile_media_id BIGINT  DEFAULT NULL,
-  p_cta_new_tab         BOOLEAN DEFAULT FALSE
-)
-RETURNS cms.offering_cards
-LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.offering_cards;
-BEGIN
-  UPDATE cms.offering_cards
-     SET title = btrim(p_title), lede = coalesce(p_lede, ''),
-         highlight_lead = coalesce(p_highlight_lead, ''),
-         highlight = coalesce(p_highlight, ''),
-         cta_label = coalesce(p_cta_label, ''),
-         cta_label_mobile = coalesce(p_cta_label_mobile, ''),
-         cta_href = nullif(btrim(coalesce(p_cta_href, '')), ''),
-         mobile_order = coalesce(p_mobile_order, 0),
-         art_media_id = p_art_media_id,
-         art_mobile_media_id = p_art_mobile_media_id,
-         cta_new_tab = coalesce(p_cta_new_tab, FALSE)
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Offering card % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
--- --------------------------------------------------------------------------
--- Report date: today in India when none is given; an edit keeps the date.
--- Signatures are unchanged, so the seeds can still supply historic dates.
--- --------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.research_create(
-  p_tab_id BIGINT, p_title TEXT, p_kind TEXT DEFAULT '',
-  p_published_on DATE DEFAULT NULL, p_href TEXT DEFAULT NULL,
-  p_cover_media_id BIGINT DEFAULT NULL, p_display_order INTEGER DEFAULT NULL
-)
-RETURNS cms.research_reports LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.research_reports;
-BEGIN
-  INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
-  VALUES (p_tab_id, btrim(p_title), coalesce(p_kind, ''),
-          coalesce(p_published_on, (now() AT TIME ZONE 'Asia/Kolkata')::DATE),
-          nullif(btrim(coalesce(p_href, '')), ''), p_cover_media_id,
-          coalesce(p_display_order,
-                   (SELECT coalesce(max(display_order), 0) + 1
-                      FROM cms.research_reports WHERE tab_id = p_tab_id)))
-  RETURNING * INTO v_row;
-  RETURN v_row;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.research_update(
-  p_id BIGINT, p_title TEXT, p_kind TEXT DEFAULT '',
-  p_published_on DATE DEFAULT NULL, p_href TEXT DEFAULT NULL,
-  p_cover_media_id BIGINT DEFAULT NULL
-)
-RETURNS cms.research_reports LANGUAGE plpgsql
-AS $$
-DECLARE v_row cms.research_reports;
-BEGIN
-  UPDATE cms.research_reports
-     SET title = btrim(p_title), kind = coalesce(p_kind, ''),
-         published_on = coalesce(p_published_on, published_on),
-         href = nullif(btrim(coalesce(p_href, '')), ''), cover_media_id = p_cover_media_id
-   WHERE id = p_id RETURNING * INTO v_row;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Research report % not found', p_id USING ERRCODE = 'no_data_found';
-  END IF;
-  RETURN v_row;
-END;
-$$;
-
--- --------------------------------------------------------------------------
--- News: order is the ranking. Move any current lead to the top first, so the
--- large card does not change when the sort stops looking at is_lead.
--- --------------------------------------------------------------------------
-UPDATE cms.news_items AS n
-   SET display_order = (SELECT min(m.display_order) - 1
-                          FROM cms.news_items m WHERE m.section_id = n.section_id)
- WHERE n.is_lead
-   AND EXISTS (SELECT 1 FROM cms.news_items m
-                WHERE m.section_id = n.section_id
-                  AND (m.display_order, m.id) < (n.display_order, n.id));
-
-CREATE OR REPLACE FUNCTION cms.news_list(p_section_id BIGINT, p_only_active BOOLEAN DEFAULT FALSE)
-RETURNS SETOF cms.news_items LANGUAGE sql STABLE
-AS $$
-  SELECT * FROM cms.news_items
-   WHERE section_id = p_section_id AND (NOT p_only_active OR is_active)
-   ORDER BY display_order, id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.news_reorder(p_section_id BIGINT, p_ids BIGINT[])
-RETURNS SETOF cms.news_items LANGUAGE plpgsql
-AS $$
-BEGIN
-  PERFORM cms.reorder_rows('cms.news_items', 'section_id', p_section_id, p_ids);
-  RETURN QUERY SELECT * FROM cms.news_items
-                WHERE section_id = p_section_id ORDER BY display_order, id;
-END;
-$$;
-
--- --------------------------------------------------------------------------
--- Public payload
---
--- Wrappers in the style of 019, so the large functions underneath are not
--- copied. Stop Scrolling: every page is served the home page's shell and
--- banner. Each page keeps its own row for whether, and where, it shows.
--- --------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.shared_section_id(p_section_id BIGINT)
-RETURNS BIGINT
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT coalesce(
-           (SELECT cms.section_id_for('home', s.section_key)
-              FROM cms.page_sections s
-             WHERE s.id = p_section_id AND s.section_key = 'app-promo'),
-           p_section_id);
-$$;
-
-ALTER FUNCTION cms.section_block_json(BIGINT) RENAME TO section_block_json_legacy;
-
-CREATE OR REPLACE FUNCTION cms.section_block_json(p_section_id BIGINT)
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-AS $$ SELECT cms.section_block_json_legacy(cms.shared_section_id(p_section_id)); $$;
-
-ALTER FUNCTION cms.tab_items_json(TEXT, BIGINT) RENAME TO tab_items_json_legacy;
-
 CREATE OR REPLACE FUNCTION cms.tab_items_json(p_section_key TEXT, p_tab_id BIGINT)
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -7306,411 +2497,111 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION cms.section_items_json(p_section_id BIGINT, p_section_key TEXT)
+CREATE OR REPLACE FUNCTION cms.tab_items_json_legacy(p_section_key TEXT, p_tab_id BIGINT)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
 AS $$
 DECLARE
-  v JSONB := cms.section_items_json_legacy(cms.shared_section_id(p_section_id), p_section_key);
+  v JSONB := '{}'::jsonb;
 BEGIN
-  IF p_section_key = 'bento' THEN
-    v := jsonb_set(v, '{cards}', coalesce((
-      SELECT jsonb_agg(e.card ORDER BY e.position)
-        FROM jsonb_array_elements(v -> 'cards') WITH ORDINALITY AS e(card, position)
-       WHERE e.position <= 4
-    ), '[]'::jsonb));
-
-  ELSIF p_section_key = 'purpose' THEN
-    v := jsonb_set(v, '{cards}', coalesce((
-      SELECT jsonb_agg(e.card || jsonb_build_object('ctaNewTab', c.cta_new_tab) ORDER BY e.position)
-        FROM jsonb_array_elements(v -> 'cards') WITH ORDINALITY AS e(card, position)
-        JOIN cms.purpose_cards c ON c.id = (e.card ->> 'id')::BIGINT
-    ), '[]'::jsonb));
-
-  ELSIF p_section_key = 'news' THEN
+  IF p_section_key = 'ipos' THEN
     SELECT jsonb_build_object('items', coalesce(jsonb_agg(
              jsonb_build_object(
-               'id',        n.id,
-               'title',     n.title,
-               'timestamp', n.published_label,
-               'href',      n.href,
-               'isLead',    n.position = 1,
-               'image',     cms.media_json(n.image_media_id)
-             ) ORDER BY n.position
+               'id',                i.id,
+               'name',              i.name,
+               'status',            i.status,
+               'dateRange',         i.date_range,
+               'priceBand',         i.price_band,
+               'issueSize',         i.issue_size,
+               'minInvestment',     i.min_investment,
+               'minInvestmentUnit', i.min_investment_unit,
+               'listingNote',       i.listing_note,
+               'listingDate',       i.listing_date,
+               'closingNote',       i.closing_note,
+               'closingDate',       i.closing_date,
+               'applyLabel',        i.apply_label,
+               'applyHref',         i.apply_href,
+               'knowMoreLabel',     i.know_more_label,
+               'knowMoreHref',      i.know_more_href
+             ) ORDER BY i.display_order, i.id
            ), '[]'::jsonb))
       INTO v
-      FROM (SELECT i.*, row_number() OVER (ORDER BY i.display_order, i.id) AS position
-              FROM cms.news_items i
-             WHERE i.section_id = p_section_id AND i.is_active) AS n
-     WHERE n.position <= 4;
+      FROM cms.ipo_items i
+     WHERE i.tab_id = p_tab_id AND i.is_active;
+
+  ELSIF p_section_key = 'offerings' THEN
+    SELECT jsonb_build_object('cards', coalesce(jsonb_agg(
+             jsonb_build_object(
+               'id',             c.id,
+               'slug',           c.slug,
+               'title',          c.title,
+               'lede',           c.lede,
+               'highlightLead',  c.highlight_lead,
+               'highlight',      c.highlight,
+               'ctaLabel',       c.cta_label,
+               'ctaLabelMobile', c.cta_label_mobile,
+               'ctaHref',        c.cta_href,
+               'mobileOrder',    c.mobile_order,
+               'art',            cms.media_json(c.art_media_id),
+               'artMobile',      cms.media_json(c.art_mobile_media_id)
+             ) ORDER BY c.display_order, c.id
+           ), '[]'::jsonb))
+      INTO v
+      FROM cms.offering_cards c
+     WHERE c.tab_id = p_tab_id AND c.is_active;
+
+  ELSIF p_section_key = 'platform' THEN
+    v := jsonb_build_object(
+      'steps', coalesce((
+        SELECT jsonb_agg(jsonb_build_object('id', s.id, 'title', s.title, 'body', s.body)
+                         ORDER BY s.display_order, s.id)
+          FROM cms.platform_steps s WHERE s.tab_id = p_tab_id AND s.is_active
+      ), '[]'::jsonb),
+      'panels', coalesce((
+        SELECT jsonb_agg(jsonb_build_object(
+                 'id', p.id, 'stepIndex', p.step_index, 'image', cms.media_json(p.media_id))
+                 ORDER BY p.display_order, p.step_index, p.id)
+          FROM cms.platform_panels p WHERE p.tab_id = p_tab_id AND p.is_active
+      ), '[]'::jsonb)
+    );
+
+  ELSIF p_section_key = 'research' THEN
+    SELECT jsonb_build_object('reports', coalesce(jsonb_agg(
+             jsonb_build_object(
+               'id',    r.id,
+               'title', r.title,
+               'kind',  r.kind,
+               'date',  r.published_on,
+               'href',  r.href,
+               'cover', cms.media_json(r.cover_media_id)
+             ) ORDER BY r.display_order, r.id
+           ), '[]'::jsonb))
+      INTO v
+      FROM cms.research_reports r
+     WHERE r.tab_id = p_tab_id AND r.is_active;
+
+  ELSIF p_section_key = 'learn' THEN
+    SELECT jsonb_build_object('lessons', coalesce(jsonb_agg(
+             jsonb_build_object(
+               'id',        l.id,
+               'title',     l.title,
+               'duration',  l.duration,
+               'date',      l.published_on,
+               'href',      l.href,
+               'thumbnail', cms.media_json(l.thumbnail_media_id)
+             ) ORDER BY l.display_order, l.id
+           ), '[]'::jsonb))
+      INTO v
+      FROM cms.lessons l
+     WHERE l.tab_id = p_tab_id AND l.is_active;
   END IF;
 
-  IF EXISTS (SELECT 1 FROM cms.content_blocks WHERE section_id = p_section_id)
-     OR EXISTS (SELECT 1 FROM cms.content_items WHERE section_id = p_section_id) THEN
-    v := v || jsonb_build_object('content', cms.content_json(p_section_id));
-  END IF;
-  RETURN v;
+  RETURN coalesce(v, '{}'::jsonb);
 END;
 $$;
 
--- --------------------------------------------------------------------------
--- Market Pulse and IPOs: not CMS content for now. The website's frontend binds
--- them straight from the CMOTS API. Their tables, rows and routines are left in
--- place; to bring one back, remove its key here and uncomment it in
--- registry.ts. The website decides where on the page those two folds sit.
--- --------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION cms.section_in_cms(p_section_key TEXT)
-RETURNS BOOLEAN
-LANGUAGE sql
-IMMUTABLE
-AS $$ SELECT p_section_key NOT IN ('market-pulse', 'ipos'); $$;
-
-CREATE OR REPLACE FUNCTION cms.section_list_by_page(p_page_slug TEXT)
-RETURNS TABLE (
-  id            BIGINT,
-  section_key   TEXT,
-  name          TEXT,
-  display_order INTEGER,
-  is_active     BOOLEAN,
-  updated_at    TIMESTAMPTZ
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT s.id, s.section_key, s.name, s.display_order, s.is_active, s.updated_at
-    FROM cms.page_sections s
-    JOIN cms.pages p ON p.id = s.page_id
-   WHERE p.slug = btrim(p_page_slug) AND cms.section_in_cms(s.section_key)
-   ORDER BY s.display_order, s.id;
-$$;
-
-ALTER FUNCTION cms.public_page_payload(TEXT) RENAME TO public_page_payload_all;
-
-CREATE OR REPLACE FUNCTION cms.public_page_payload(p_page_slug TEXT)
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT CASE
-           WHEN full_page.doc IS NULL THEN NULL
-           ELSE jsonb_set(full_page.doc, '{sections}', coalesce((
-                  SELECT jsonb_agg(e.section ORDER BY e.position)
-                    FROM jsonb_array_elements(full_page.doc -> 'sections')
-                         WITH ORDINALITY AS e(section, position)
-                   WHERE cms.section_in_cms(e.section ->> 'key')
-                ), '[]'::jsonb))
-         END
-    FROM (SELECT cms.public_page_payload_all(p_page_slug) AS doc) AS full_page;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.overview_counts()
-RETURNS TABLE (
-  label    TEXT,
-  total    BIGINT,
-  inactive BIGINT
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT 'Sections'::TEXT, count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.page_sections WHERE cms.section_in_cms(section_key)
-  UNION ALL
-  SELECT 'Media assets', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.media_assets
-  UNION ALL
-  SELECT 'Navigation links', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.navigation_items
-  UNION ALL
-  SELECT 'Administrators', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.admin_users
-  UNION ALL
-  -- IPOs come from CMOTS for now:
-  -- SELECT 'IPOs', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.ipo_items
-  -- UNION ALL
-  SELECT 'Offering cards', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.offering_cards
-  UNION ALL
-  SELECT 'Research reports', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.research_reports
-  UNION ALL
-  SELECT 'Lessons', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.lessons
-  UNION ALL
-  SELECT 'News stories', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.news_items
-  UNION ALL
-  SELECT 'Testimonials', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.testimonials
-  UNION ALL
-  SELECT 'Pricing plans', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.pricing_plans
-  UNION ALL
-  SELECT 'FAQs', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.faq_items
-  UNION ALL
-  SELECT 'Promotional banners', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.promo_banners;
-$$;
-
--- --------------------------------------------------------------------------
--- the 016 boundary, re-applied to what this migration created
--- --------------------------------------------------------------------------
-DO $boundary$
-DECLARE
-  r RECORD;
-BEGIN
-  FOR r IN
-    SELECT p.oid::regprocedure AS sig
-      FROM pg_proc p
-      JOIN pg_namespace n ON n.oid = p.pronamespace
-     WHERE n.nspname = 'cms'
-       AND p.prokind = 'f'
-       AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
-  LOOP
-    EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = cms, public', r.sig);
-    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', r.sig);
-  END LOOP;
-END
-$boundary$;
-
-DO $grants$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sbi_cms_api') THEN
-    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA cms TO sbi_cms_api;
-    REVOKE ALL ON ALL TABLES IN SCHEMA cms FROM sbi_cms_api;
-  END IF;
-END
-$grants$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('021_brd_sprint1.sql');
-
-
--- ==========================================================================
--- MIGRATION 022_seo_file_limit.sql
--- ==========================================================================
--- ============================================================================
--- 022_seo_file_limit.sql — at most 3 uploaded XML files, for now.
---
--- Enforced here rather than in the dashboard, so it also holds for a direct API
--- call and for two editors uploading at once. Replacing a file that exists is
--- not a new file and is always allowed. Nothing already stored is removed.
---
--- To change the limit, change it here and MAX_FILES in SeoFilesScreen.tsx.
--- ============================================================================
-
-SET search_path = cms, public;
-
-CREATE OR REPLACE FUNCTION cms.seo_file_upsert(p_file_name TEXT, p_content TEXT)
-RETURNS TABLE (id BIGINT, file_name TEXT, size_bytes INTEGER, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ)
-LANGUAGE plpgsql
-SECURITY DEFINER SET search_path = cms, public
-AS $$
-#variable_conflict use_column
-BEGIN
-  -- One uploader at a time, or two could each count 2 and both add a third.
-  PERFORM pg_advisory_xact_lock(hashtext('cms.seo_files'));
-
-  IF NOT EXISTS (SELECT 1 FROM cms.seo_files f WHERE f.file_name = p_file_name)
-     AND (SELECT count(*) FROM cms.seo_files) >= 3 THEN
-    RAISE EXCEPTION 'You can keep up to 3 XML files. Delete one first, or upload with an existing name to replace it.'
-      USING ERRCODE = 'restrict_violation';
-  END IF;
-
-  RETURN QUERY
-    INSERT INTO cms.seo_files AS f (file_name, content, size_bytes)
-    VALUES (p_file_name, p_content, octet_length(p_content))
-    ON CONFLICT (file_name) DO UPDATE
-       SET content = EXCLUDED.content,
-           size_bytes = EXCLUDED.size_bytes,
-           updated_at = now()
-    RETURNING f.id, f.file_name, f.size_bytes, f.created_at, f.updated_at;
-END;
-$$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('022_seo_file_limit.sql');
-
-
--- ==========================================================================
--- MIGRATION 023_sector_sprint2.sql
--- ==========================================================================
--- ============================================================================
--- 023_sector_sprint2.sql — the Sector Snapshot page is Sprint 2.
---
--- The page is hidden from the CMS: no public payload, no section list, not in
--- the Overview counts. Anything already stored is kept.
---
--- A rule in the routines, not pages.is_active = FALSE: on a new machine the
--- seeds run after the migrations, so a flag set here could not cover rows that
--- do not exist yet.
---
--- To bring it back in Sprint 2: add a migration that makes cms.page_in_cms()
--- return TRUE, then uncomment SECTOR in pages.ts, the Sector block in
--- scripts/generate-pages-seed.mjs, db/seeds/006_sector.sql and the 'sector'
--- entry in db/seeds/007_inner_shared.sql, and run
--- `node scripts/sync-registry.mjs` and `npm run db:seed` as needed.
--- ============================================================================
-
-SET search_path = cms, public;
-
-CREATE OR REPLACE FUNCTION cms.page_in_cms(p_page_slug TEXT)
-RETURNS BOOLEAN
-LANGUAGE sql
-IMMUTABLE
-AS $$ SELECT btrim(p_page_slug) <> 'sector'; $$;
-
-CREATE OR REPLACE FUNCTION cms.section_list_by_page(p_page_slug TEXT)
-RETURNS TABLE (
-  id            BIGINT,
-  section_key   TEXT,
-  name          TEXT,
-  display_order INTEGER,
-  is_active     BOOLEAN,
-  updated_at    TIMESTAMPTZ
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT s.id, s.section_key, s.name, s.display_order, s.is_active, s.updated_at
-    FROM cms.page_sections s
-    JOIN cms.pages p ON p.id = s.page_id
-   WHERE p.slug = btrim(p_page_slug)
-     AND cms.page_in_cms(p.slug)
-     AND cms.section_in_cms(s.section_key)
-   ORDER BY s.display_order, s.id;
-$$;
-
-CREATE OR REPLACE FUNCTION cms.public_page_payload(p_page_slug TEXT)
-RETURNS JSONB
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT CASE
-           WHEN full_page.doc IS NULL THEN NULL
-           ELSE jsonb_set(full_page.doc, '{sections}', coalesce((
-                  SELECT jsonb_agg(e.section ORDER BY e.position)
-                    FROM jsonb_array_elements(full_page.doc -> 'sections')
-                         WITH ORDINALITY AS e(section, position)
-                   WHERE cms.section_in_cms(e.section ->> 'key')
-                ), '[]'::jsonb))
-         END
-    FROM (SELECT CASE WHEN cms.page_in_cms(p_page_slug)
-                      THEN cms.public_page_payload_all(p_page_slug)
-                 END AS doc) AS full_page;
-$$;
-
-/* The sections of pages the CMS manages, for the counts below. */
-CREATE OR REPLACE FUNCTION cms.managed_section_ids()
-RETURNS SETOF BIGINT
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT s.id
-    FROM cms.page_sections s
-    JOIN cms.pages p ON p.id = s.page_id
-   WHERE cms.page_in_cms(p.slug) AND cms.section_in_cms(s.section_key);
-$$;
-
-CREATE OR REPLACE FUNCTION cms.overview_counts()
-RETURNS TABLE (
-  label    TEXT,
-  total    BIGINT,
-  inactive BIGINT
-)
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT 'Sections'::TEXT, count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.page_sections WHERE id IN (SELECT cms.managed_section_ids())
-  UNION ALL
-  SELECT 'Media assets', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.media_assets
-  UNION ALL
-  SELECT 'Navigation links', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.navigation_items
-  UNION ALL
-  SELECT 'Administrators', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.admin_users
-  UNION ALL
-  -- IPOs come from CMOTS for now:
-  -- SELECT 'IPOs', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.ipo_items
-  -- UNION ALL
-  SELECT 'Offering cards', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.offering_cards
-  UNION ALL
-  SELECT 'Research reports', count(*), count(*) FILTER (WHERE NOT r.is_active)
-    FROM cms.research_reports r
-    JOIN cms.section_tabs t ON t.id = r.tab_id
-   WHERE t.section_id IN (SELECT cms.managed_section_ids())
-  UNION ALL
-  SELECT 'Lessons', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.lessons
-  UNION ALL
-  SELECT 'News stories', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.news_items
-  UNION ALL
-  SELECT 'Testimonials', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.testimonials
-  UNION ALL
-  SELECT 'Pricing plans', count(*), count(*) FILTER (WHERE NOT is_active) FROM cms.pricing_plans
-  UNION ALL
-  SELECT 'FAQs', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.faq_items WHERE section_id IN (SELECT cms.managed_section_ids())
-  UNION ALL
-  SELECT 'Promotional banners', count(*), count(*) FILTER (WHERE NOT is_active)
-    FROM cms.promo_banners WHERE section_id IN (SELECT cms.managed_section_ids());
-$$;
-
--- --------------------------------------------------------------------------
--- the 016 boundary, re-applied to what this migration created
--- --------------------------------------------------------------------------
-DO $boundary$
-DECLARE
-  r RECORD;
-BEGIN
-  FOR r IN
-    SELECT p.oid::regprocedure AS sig
-      FROM pg_proc p
-      JOIN pg_namespace n ON n.oid = p.pronamespace
-     WHERE n.nspname = 'cms'
-       AND p.prokind = 'f'
-       AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
-  LOOP
-    EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = cms, public', r.sig);
-    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', r.sig);
-  END LOOP;
-END
-$boundary$;
-
-DO $grants$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sbi_cms_api') THEN
-    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA cms TO sbi_cms_api;
-    REVOKE ALL ON ALL TABLES IN SCHEMA cms FROM sbi_cms_api;
-  END IF;
-END
-$grants$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('023_sector_sprint2.sql');
-
-
--- ==========================================================================
--- MIGRATION 024_hide_pricing_sticky.sql
--- ==========================================================================
--- ============================================================================
--- 024_hide_pricing_sticky.sql — Pricing and Sticky Nudge leave the CMS.
---
--- Neither is in the Sprint 1 BRD: the plans will come from the Brokerage Plans
--- CMS in a later sprint, and the sticky nudge has no CMS requirement. Their
--- rows and tables stay untouched; section_in_cms() just stops listing them, so
--- the dashboard, the overview counts and the public payload skip them, the
--- same way market-pulse and ipos are skipped.
---
--- To bring one back: remove its key from the list below and uncomment its
--- entry in src/server/cms/registry.ts and cms-backend's registry.json.
--- ============================================================================
-
-SET search_path = cms, public;
-
-CREATE OR REPLACE FUNCTION cms.section_in_cms(p_section_key TEXT)
-RETURNS BOOLEAN
-LANGUAGE sql
-IMMUTABLE
-AS $$ SELECT p_section_key NOT IN ('market-pulse', 'ipos', 'pricing', 'sticky-nudge'); $$;
-
-INSERT INTO cms.schema_migrations (filename) VALUES ('024_hide_pricing_sticky.sql');
+INSERT INTO cms.schema_migrations (filename) VALUES ('025_public_payload_functions.sql');
 
 
 -- ==========================================================================
@@ -7740,40 +2631,221 @@ SET search_path = cms, public;
 -- Uploading a replacement through the dashboard writes a new file and repoints
 -- the row; nothing here assumes the CMS owns the bytes.
 -- ---------------------------------------------------------------------------
-SELECT cms.media_create('/figma/header/logo-main.svg', 'logo-main.svg', 'image/svg+xml',
-                        'SBI Securities', 'Header logo', NULL, 175, 42, 'brand');
-SELECT cms.media_create('/figma/footer/logo-a.svg', 'logo-a.svg', 'image/svg+xml',
-                        'SBI Securities', 'Footer logo', NULL, 147, 35, 'brand');
-SELECT cms.media_create('/figma/hero/mockup.png', 'mockup.png', 'image/png',
-                        '', 'Hero phone mockup', NULL, 414, 560, 'hero');
-SELECT cms.media_create('/figma/hero/star.svg', 'star.svg', 'image/svg+xml',
-                        '', 'Rating star', NULL, 26, 26, 'hero');
-SELECT cms.media_create('/figma/hero/backed-by-sbi.png', 'backed-by-sbi.png', 'image/png',
-                        'Backed by SBI', 'Backed by SBI lockup', NULL, 94, 28, 'hero');
-SELECT cms.media_create('/figma/footer/social-1.svg', 'social-1.svg', 'image/svg+xml',
-                        'Instagram', NULL, NULL, 24, 24, 'social');
-SELECT cms.media_create('/figma/footer/social-2.svg', 'social-2.svg', 'image/svg+xml',
-                        'X', NULL, NULL, 24, 24, 'social');
-SELECT cms.media_create('/figma/footer/social-3.svg', 'social-3.svg', 'image/svg+xml',
-                        'Facebook', NULL, NULL, 24, 24, 'social');
-SELECT cms.media_create('/figma/footer/social-4.svg', 'social-4.svg', 'image/svg+xml',
-                        'LinkedIn', NULL, NULL, 24, 24, 'social');
-SELECT cms.media_create('/figma/footer/social-5.svg', 'social-5.svg', 'image/svg+xml',
-                        'YouTube', NULL, NULL, 24, 24, 'social');
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/header/logo-main.svg'), btrim('logo-main.svg'), btrim('image/svg+xml'), coalesce('SBI Securities', ''),
+    'Header logo', (NULL)::BIGINT, 175, 42, coalesce(nullif(btrim('brand'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/logo-a.svg'), btrim('logo-a.svg'), btrim('image/svg+xml'), coalesce('SBI Securities', ''),
+    'Footer logo', (NULL)::BIGINT, 147, 35, coalesce(nullif(btrim('brand'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/hero/mockup.png'), btrim('mockup.png'), btrim('image/png'), coalesce('', ''),
+    'Hero phone mockup', (NULL)::BIGINT, 414, 560, coalesce(nullif(btrim('hero'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/hero/star.svg'), btrim('star.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'Rating star', (NULL)::BIGINT, 26, 26, coalesce(nullif(btrim('hero'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/hero/backed-by-sbi.png'), btrim('backed-by-sbi.png'), btrim('image/png'), coalesce('Backed by SBI', ''),
+    'Backed by SBI lockup', (NULL)::BIGINT, 94, 28, coalesce(nullif(btrim('hero'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/social-1.svg'), btrim('social-1.svg'), btrim('image/svg+xml'), coalesce('Instagram', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, 24, 24, coalesce(nullif(btrim('social'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/social-2.svg'), btrim('social-2.svg'), btrim('image/svg+xml'), coalesce('X', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, 24, 24, coalesce(nullif(btrim('social'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/social-3.svg'), btrim('social-3.svg'), btrim('image/svg+xml'), coalesce('Facebook', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, 24, 24, coalesce(nullif(btrim('social'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/social-4.svg'), btrim('social-4.svg'), btrim('image/svg+xml'), coalesce('LinkedIn', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, 24, 24, coalesce(nullif(btrim('social'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/social-5.svg'), btrim('social-5.svg'), btrim('image/svg+xml'), coalesce('YouTube', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, 24, 24, coalesce(nullif(btrim('social'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
 
 -- ---------------------------------------------------------------------------
 -- site settings (BRAND + SEARCH_PLACEHOLDER)
 -- ---------------------------------------------------------------------------
-SELECT cms.site_settings_update(
-  'SBI Securities',
-  'SBICAP Securities Limited',
-  'Marathon Futurex, B-wing, 12th Floor, Lower Parel East, Mumbai – 400013',
-  '022 6854 5555 / 022 4001 4155',
-  'helpdesk@sbicapsec.com',
-  'Search for Stocks, F&O, MF and More',
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/header/logo-main.svg'),
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/footer/logo-a.svg')
-);
+INSERT INTO cms.site_settings (
+    id, brand_name, legal_name, address, phone, email, search_placeholder,
+    logo_media_id, footer_logo_media_id, connect_label, stocks_heading
+  )
+  VALUES (
+    TRUE, btrim('SBI Securities'), btrim('SBICAP Securities Limited'), coalesce('Marathon Futurex, B-wing, 12th Floor, Lower Parel East, Mumbai – 400013', ''),
+    coalesce('022 6854 5555 / 022 4001 4155', ''), coalesce('helpdesk@sbicapsec.com', ''), coalesce('Search for Stocks, F&O, MF and More', ''),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/header/logo-main.svg'))::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/footer/logo-a.svg'))::BIGINT,
+    coalesce((NULL)::TEXT, ''), coalesce((NULL)::TEXT, '')
+  )
+  ON CONFLICT (id) DO UPDATE
+     SET brand_name           = EXCLUDED.brand_name,
+         legal_name           = EXCLUDED.legal_name,
+         address              = EXCLUDED.address,
+         phone                = EXCLUDED.phone,
+         email                = EXCLUDED.email,
+         search_placeholder   = EXCLUDED.search_placeholder,
+         logo_media_id        = EXCLUDED.logo_media_id,
+         footer_logo_media_id = EXCLUDED.footer_logo_media_id,
+         connect_label        = EXCLUDED.connect_label,
+         stocks_heading       = EXCLUDED.stocks_heading;
 
 -- ---------------------------------------------------------------------------
 -- page + sections
@@ -7814,18 +2886,25 @@ ON CONFLICT (page_id, section_key) DO UPDATE
 -- ---------------------------------------------------------------------------
 -- SEO — taken from the marketing site's existing route metadata
 -- ---------------------------------------------------------------------------
-SELECT cms.seo_upsert(
-  'home',
-  'Online Trading and Investment Services | SBI Securities',
-  'Open a free Demat account with SBI Securities. Trade equity, IPOs, derivatives, mutual funds and more, backed by the trust of SBI.',
-  ARRAY['demat account', 'online trading', 'share market', 'IPO', 'mutual funds',
-        'SBI Securities', 'stock broker india'],
-  'https://www.sbisecurities.in/',
-  NULL,
-  NULL,
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/hero/backed-by-sbi.png'),
-  'index,follow'
-);
+INSERT INTO cms.seo_metadata (
+    page_id, meta_title, meta_description, meta_keywords, canonical_url,
+    og_title, og_description, og_image_media_id, robots
+  )
+  VALUES (
+    (SELECT id FROM cms.pages WHERE slug = btrim('home')), coalesce('Online Trading and Investment Services | SBI Securities', ''), coalesce('Open a free Demat account with SBI Securities. Trade equity, IPOs, derivatives, mutual funds and more, backed by the trust of SBI.', ''),
+    coalesce((ARRAY['demat account', 'online trading', 'share market', 'IPO', 'mutual funds',
+        'SBI Securities', 'stock broker india'])::TEXT[], '{}'), 'https://www.sbisecurities.in/', (NULL)::TEXT, (NULL)::TEXT,
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/hero/backed-by-sbi.png'))::BIGINT, coalesce(nullif(btrim('index,follow'), ''), 'index,follow')
+  )
+  ON CONFLICT (page_id) DO UPDATE
+     SET meta_title        = EXCLUDED.meta_title,
+         meta_description  = EXCLUDED.meta_description,
+         meta_keywords     = EXCLUDED.meta_keywords,
+         canonical_url     = EXCLUDED.canonical_url,
+         og_title          = EXCLUDED.og_title,
+         og_description    = EXCLUDED.og_description,
+         og_image_media_id = EXCLUDED.og_image_media_id,
+         robots            = EXCLUDED.robots;
 
 -- ---------------------------------------------------------------------------
 -- navigation menus
@@ -7976,61 +3055,810 @@ SET search_path = cms, public;
 -- --------------------------------------------------------------------------
 -- media — artwork the dashboard can swap; glyphs stay in the components
 -- --------------------------------------------------------------------------
-SELECT cms.media_create('/figma/header/logo-mark.svg', 'logo-mark.svg', 'image/svg+xml', 'SBI Securities registered mark', NULL, NULL, NULL, NULL, 'brand');
-SELECT cms.media_create('/figma/footer/logo-b.svg', 'logo-b.svg', 'image/svg+xml', 'SBI Securities', NULL, NULL, NULL, NULL, 'brand');
-SELECT cms.media_create('/figma/footer/phone.png', 'phone.png', 'image/png', '', NULL, NULL, NULL, NULL, 'app-promo');
-SELECT cms.media_create('/figma/market-pulse/bull-bear.svg', 'bull-bear.svg', 'image/svg+xml', '', NULL, NULL, NULL, NULL, 'market-pulse');
-SELECT cms.media_create('/figma/bento/margin-scale.png', 'margin-scale.png', 'image/png', '', NULL, NULL, NULL, NULL, 'bento');
-SELECT cms.media_create('/figma/bento/nri-globe.png', 'nri-globe.png', 'image/png', '', NULL, NULL, NULL, NULL, 'bento');
-SELECT cms.media_create('/figma/bento/nri-phone.png', 'nri-phone.png', 'image/png', '', NULL, NULL, NULL, NULL, 'bento');
-SELECT cms.media_create('/figma/bento/support-india.png', 'support-india.png', 'image/png', '', NULL, NULL, NULL, NULL, 'bento');
-SELECT cms.media_create('/figma/bento/baskets-chart.png', 'baskets-chart.png', 'image/png', '', NULL, NULL, NULL, NULL, 'bento');
-SELECT cms.media_create('/figma/bento/baskets-phone.png', 'baskets-phone.png', 'image/png', '', NULL, NULL, NULL, NULL, 'bento');
-SELECT cms.media_create('/figma/offerings/home-loan.svg', 'home-loan.svg', 'image/svg+xml', '', NULL, NULL, NULL, NULL, 'offerings');
-SELECT cms.media_create('/figma/offerings/education-loan.svg', 'education-loan.svg', 'image/svg+xml', '', NULL, NULL, NULL, NULL, 'offerings');
-SELECT cms.media_create('/figma/offerings/car-loan.svg', 'car-loan.svg', 'image/svg+xml', '', NULL, NULL, NULL, NULL, 'offerings');
-SELECT cms.media_create('/figma/offerings/mobile/home-loan.svg', 'home-loan.svg', 'image/svg+xml', '', NULL, NULL, NULL, NULL, 'offerings');
-SELECT cms.media_create('/figma/offerings/mobile/education-loan.svg', 'education-loan.svg', 'image/svg+xml', '', NULL, NULL, NULL, NULL, 'offerings');
-SELECT cms.media_create('/figma/offerings/mobile/car-loan.svg', 'car-loan.svg', 'image/svg+xml', '', NULL, NULL, NULL, NULL, 'offerings');
-SELECT cms.media_create('/figma/offerings/life-insurance.png', 'life-insurance.png', 'image/png', '', NULL, NULL, NULL, NULL, 'offerings');
-SELECT cms.media_create('/figma/offerings/health-insurance.png', 'health-insurance.png', 'image/png', '', NULL, NULL, NULL, NULL, 'offerings');
-SELECT cms.media_create('/figma/offerings/term-insurance.png', 'term-insurance.png', 'image/png', '', NULL, NULL, NULL, NULL, 'offerings');
-SELECT cms.media_create('/figma/purpose/retirement.png', 'retirement.png', 'image/png', '', NULL, NULL, NULL, NULL, 'purpose');
-SELECT cms.media_create('/figma/purpose/wealth.png', 'wealth.png', 'image/png', '', NULL, NULL, NULL, NULL, 'purpose');
-SELECT cms.media_create('/figma/purpose/education.png', 'education.png', 'image/png', '', NULL, NULL, NULL, NULL, 'purpose');
-SELECT cms.media_create('/figma/purpose/home.png', 'home.png', 'image/png', '', NULL, NULL, NULL, NULL, 'purpose');
-SELECT cms.media_create('/figma/platform/app-panel.png', 'app-panel.png', 'image/png', '', NULL, NULL, NULL, NULL, 'platform');
-SELECT cms.media_create('/figma/platform/terminal-panel.png', 'terminal-panel.png', 'image/png', '', NULL, NULL, NULL, NULL, 'platform');
-SELECT cms.media_create('/figma/research/report-1.png', 'report-1.png', 'image/png', '', NULL, NULL, NULL, NULL, 'research');
-SELECT cms.media_create('/figma/research/report-2.png', 'report-2.png', 'image/png', '', NULL, NULL, NULL, NULL, 'research');
-SELECT cms.media_create('/figma/research/report-3.png', 'report-3.png', 'image/png', '', NULL, NULL, NULL, NULL, 'research');
-SELECT cms.media_create('/figma/research/report-4.png', 'report-4.png', 'image/png', '', NULL, NULL, NULL, NULL, 'research');
-SELECT cms.media_create('/figma/news/lead.png', 'lead.png', 'image/png', '', NULL, NULL, NULL, NULL, 'news');
-SELECT cms.media_create('/figma/news/item-1.png', 'item-1.png', 'image/png', '', NULL, NULL, NULL, NULL, 'news');
-SELECT cms.media_create('/figma/news/item-2.png', 'item-2.png', 'image/png', '', NULL, NULL, NULL, NULL, 'news');
-SELECT cms.media_create('/figma/news/item-3.png', 'item-3.png', 'image/png', '', NULL, NULL, NULL, NULL, 'news');
-SELECT cms.media_create('/figma/learn/lesson-1.png', 'lesson-1.png', 'image/png', '', NULL, NULL, NULL, NULL, 'learn');
-SELECT cms.media_create('/figma/learn/lesson-2.png', 'lesson-2.png', 'image/png', '', NULL, NULL, NULL, NULL, 'learn');
-SELECT cms.media_create('/figma/learn/lesson-3.png', 'lesson-3.png', 'image/png', '', NULL, NULL, NULL, NULL, 'learn');
-SELECT cms.media_create('/figma/learn/lesson-4.png', 'lesson-4.png', 'image/png', '', NULL, NULL, NULL, NULL, 'learn');
-SELECT cms.media_create('/figma/pricing/suvidha.png', 'suvidha.png', 'image/png', '', NULL, NULL, NULL, NULL, 'pricing');
-SELECT cms.media_create('/figma/pricing/prozero.png', 'prozero.png', 'image/png', '', NULL, NULL, NULL, NULL, 'pricing');
-SELECT cms.media_create('/figma/pricing/women.png', 'women.png', 'image/png', '', NULL, NULL, NULL, NULL, 'pricing');
-SELECT cms.media_create('/figma/sticky/thea.png', 'thea.png', 'image/png', '', NULL, NULL, NULL, NULL, 'sticky-nudge');
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/header/logo-mark.svg'), btrim('logo-mark.svg'), btrim('image/svg+xml'), coalesce('SBI Securities registered mark', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('brand'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/logo-b.svg'), btrim('logo-b.svg'), btrim('image/svg+xml'), coalesce('SBI Securities', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('brand'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/phone.png'), btrim('phone.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('app-promo'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/market-pulse/bull-bear.svg'), btrim('bull-bear.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('market-pulse'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/bento/margin-scale.png'), btrim('margin-scale.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('bento'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/bento/nri-globe.png'), btrim('nri-globe.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('bento'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/bento/nri-phone.png'), btrim('nri-phone.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('bento'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/bento/support-india.png'), btrim('support-india.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('bento'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/bento/baskets-chart.png'), btrim('baskets-chart.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('bento'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/bento/baskets-phone.png'), btrim('baskets-phone.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('bento'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/offerings/home-loan.svg'), btrim('home-loan.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/offerings/education-loan.svg'), btrim('education-loan.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/offerings/car-loan.svg'), btrim('car-loan.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/offerings/mobile/home-loan.svg'), btrim('home-loan.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/offerings/mobile/education-loan.svg'), btrim('education-loan.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/offerings/mobile/car-loan.svg'), btrim('car-loan.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/offerings/life-insurance.png'), btrim('life-insurance.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/offerings/health-insurance.png'), btrim('health-insurance.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/offerings/term-insurance.png'), btrim('term-insurance.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/purpose/retirement.png'), btrim('retirement.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('purpose'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/purpose/wealth.png'), btrim('wealth.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('purpose'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/purpose/education.png'), btrim('education.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('purpose'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/purpose/home.png'), btrim('home.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('purpose'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/platform/app-panel.png'), btrim('app-panel.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('platform'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/platform/terminal-panel.png'), btrim('terminal-panel.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('platform'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/research/report-1.png'), btrim('report-1.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('research'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/research/report-2.png'), btrim('report-2.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('research'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/research/report-3.png'), btrim('report-3.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('research'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/research/report-4.png'), btrim('report-4.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('research'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/news/lead.png'), btrim('lead.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('news'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/news/item-1.png'), btrim('item-1.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('news'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/news/item-2.png'), btrim('item-2.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('news'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/news/item-3.png'), btrim('item-3.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('news'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/learn/lesson-1.png'), btrim('lesson-1.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('learn'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/learn/lesson-2.png'), btrim('lesson-2.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('learn'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/learn/lesson-3.png'), btrim('lesson-3.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('learn'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/learn/lesson-4.png'), btrim('lesson-4.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('learn'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/pricing/suvidha.png'), btrim('suvidha.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('pricing'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/pricing/prozero.png'), btrim('prozero.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('pricing'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/pricing/women.png'), btrim('women.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('pricing'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/sticky/thea.png'), btrim('thea.png'), btrim('image/png'), coalesce('', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('sticky-nudge'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
 
 -- --------------------------------------------------------------------------
 -- site settings — BRAND, SEARCH_PLACEHOLDER
 -- --------------------------------------------------------------------------
-SELECT cms.site_settings_update(
-  'SBI Securities',
-  'SBICAP Securities Limited',
-  'Marathon Futurex, B-wing, 12th Floor, Lower Parel East, Mumbai – 400013',
-  '022 6854 5555 / 022 4001 4155',
-  'helpdesk@sbicapsec.com',
-  'Search for Stocks, F&O, MF and More',
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/header/logo-main.svg'),
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/footer/logo-a.svg')
-);
+INSERT INTO cms.site_settings (
+    id, brand_name, legal_name, address, phone, email, search_placeholder,
+    logo_media_id, footer_logo_media_id, connect_label, stocks_heading
+  )
+  VALUES (
+    TRUE, btrim('SBI Securities'), btrim('SBICAP Securities Limited'), coalesce('Marathon Futurex, B-wing, 12th Floor, Lower Parel East, Mumbai – 400013', ''),
+    coalesce('022 6854 5555 / 022 4001 4155', ''), coalesce('helpdesk@sbicapsec.com', ''), coalesce('Search for Stocks, F&O, MF and More', ''),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/header/logo-main.svg'))::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/footer/logo-a.svg'))::BIGINT,
+    coalesce((NULL)::TEXT, ''), coalesce((NULL)::TEXT, '')
+  )
+  ON CONFLICT (id) DO UPDATE
+     SET brand_name           = EXCLUDED.brand_name,
+         legal_name           = EXCLUDED.legal_name,
+         address              = EXCLUDED.address,
+         phone                = EXCLUDED.phone,
+         email                = EXCLUDED.email,
+         search_placeholder   = EXCLUDED.search_placeholder,
+         logo_media_id        = EXCLUDED.logo_media_id,
+         footer_logo_media_id = EXCLUDED.footer_logo_media_id,
+         connect_label        = EXCLUDED.connect_label,
+         stocks_heading       = EXCLUDED.stocks_heading;
 
 -- --------------------------------------------------------------------------
 -- footer navigation — FOOTER_PRIMARY, FOOTER_SECONDARY, Help & Support
@@ -8057,88 +3885,334 @@ DO $seed$
 DECLARE
   v_group BIGINT;
 BEGIN
-  v_group := (cms.nav_item_create('footer-primary', 'TRADE & INVEST', '#')).id;
-  PERFORM cms.nav_item_create('footer-primary', 'Equity', '/equity', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'IPO', '/ipo', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'Derivative', '/derivative', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'Margin Trading Facility', '/margin-trading-facility', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'Equity SIP', '/equity-sip', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'ETF', '/etf', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'Corporate FDs', '/corporate-fds', v_group);
-  PERFORM cms.nav_item_create('footer-primary', '54EC Bonds', '/cgs-bond', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'Mutual Fund', '/mutual-fund', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'NPS', '/nps', v_group);
-  v_group := (cms.nav_item_create('footer-primary', 'OPEN DEMAT ACCOUNT', '#')).id;
-  PERFORM cms.nav_item_create('footer-primary', 'Open Demat Account', '/open-account', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'NRI Demat Account', '/nri-demat-account', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'Corporate Demat Account', '/corporate-demat-account', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'Women''s Demat Account', '/women-s-demat-account', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'Brokerage Plans', '/brokerage-plans', v_group);
-  PERFORM cms.nav_item_create('footer-primary', 'Account Opening Process', '/account-opening-process', v_group);
-  v_group := (cms.nav_item_create('footer-col-1', 'CALCULATORS', '#')).id;
-  PERFORM cms.nav_item_create('footer-col-1', 'MF Returns Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'SIP Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'Lumpsum Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'Step-up SIP Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'SWP Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'FD Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'NPS Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'Home Loan EMI Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'Car Loan EMI Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'CAGR Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'Loan EMI Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'RD Calculator', '/calculators', v_group);
-  PERFORM cms.nav_item_create('footer-col-1', 'Retirement Calculator', '/calculators', v_group);
-  v_group := (cms.nav_item_create('footer-col-2', 'MARKETS', '#')).id;
-  PERFORM cms.nav_item_create('footer-col-2', 'Nifty 50', '/markets/nifty-50', v_group);
-  PERFORM cms.nav_item_create('footer-col-2', 'Sensex', '/markets/sensex', v_group);
-  PERFORM cms.nav_item_create('footer-col-2', 'Bank Nifty', '/markets/bank-nifty', v_group);
-  PERFORM cms.nav_item_create('footer-col-2', 'FinNifty', '/markets/finnifty', v_group);
-  PERFORM cms.nav_item_create('footer-col-2', 'Midcap', '/markets/midcap', v_group);
-  PERFORM cms.nav_item_create('footer-col-2', 'Smallcap', '/markets/smallcap', v_group);
-  PERFORM cms.nav_item_create('footer-col-2', 'Gift Nifty', '/markets/gift-nifty', v_group);
-  PERFORM cms.nav_item_create('footer-col-2', 'Global Markets', '/markets/global-markets', v_group);
-  v_group := (cms.nav_item_create('footer-col-2', 'LOANS', '#')).id;
-  PERFORM cms.nav_item_create('footer-col-2', 'Home Loan', '/loans/home-loan', v_group);
-  PERFORM cms.nav_item_create('footer-col-2', 'Car Loan', '/loans/car-loan', v_group);
-  PERFORM cms.nav_item_create('footer-col-2', 'Education Loan', '/loans/education-loan', v_group);
-  v_group := (cms.nav_item_create('footer-col-3', 'LEARNING CENTRE', '#')).id;
-  PERFORM cms.nav_item_create('footer-col-3', 'Investor Awareness Program', '/investor-awareness-program', v_group);
-  PERFORM cms.nav_item_create('footer-col-3', 'Blogs', '/blogs', v_group);
-  PERFORM cms.nav_item_create('footer-col-3', 'News', '/news', v_group);
-  PERFORM cms.nav_item_create('footer-col-3', 'Research Reports', '/research-reports', v_group);
-  PERFORM cms.nav_item_create('footer-col-3', 'Holiday Calendar', '/holiday-calendar', v_group);
-  PERFORM cms.nav_item_create('footer-col-3', 'Downloads', '/downloads', v_group);
-  v_group := (cms.nav_item_create('footer-col-3', 'INSURANCES', '#')).id;
-  PERFORM cms.nav_item_create('footer-col-3', 'Home Loan', '/insurance/home-loan', v_group);
-  PERFORM cms.nav_item_create('footer-col-3', 'Car Loan', '/insurance/car-loan', v_group);
-  PERFORM cms.nav_item_create('footer-col-3', 'Education Loan', '/insurance/education-loan', v_group);
-  v_group := (cms.nav_item_create('footer-col-4', 'SUPPORT & COMPANY', '#')).id;
-  PERFORM cms.nav_item_create('footer-col-4', 'About us', '/about-us', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'Contact us', '/contact-us', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'Careers', '/careers', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'In the Media', '/in-the-media', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'Branch Locator', '/branch-locator', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'CSR', '/csr', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'Security tips', '/security-tips', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'Disclaimer', '/disclaimer', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'Privacy Policy', '/privacy-policy', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'Cookies Policy', '/cookies-policy', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'DND Policy', '/dnd-policy', v_group);
-  PERFORM cms.nav_item_create('footer-col-4', 'Terms & Conditions', '/terms-and-conditions', v_group);
-  v_group := (cms.nav_item_create('footer-col-5', 'USEFUL LINKS', '#')).id;
-  PERFORM cms.nav_item_create('footer-col-5', 'Budget 2026', '/budget-2026', v_group);
-  PERFORM cms.nav_item_create('footer-col-5', 'SBI Realty', '/sso-realty', v_group);
-  PERFORM cms.nav_item_create('footer-col-5', 'Recovery Module', '/recovery-module', v_group);
-  PERFORM cms.nav_item_create('footer-col-5', 'Block Online Access', '/block-online-access', v_group);
-  PERFORM cms.nav_item_create('footer-col-5', 'Request for Proposal', '/request-for-proposal', v_group);
-  PERFORM cms.nav_item_create('footer-col-5', 'Disclosures', '/disclosures', v_group);
-  PERFORM cms.nav_item_create('footer-col-5', 'Announcements', '/announcements', v_group);
-  PERFORM cms.nav_item_create('footer-col-5', 'Investor Charter', '/investor-charter', v_group);
-  PERFORM cms.nav_item_create('footer-col-5', 'Investor Awareness', '/investor-awareness', v_group);
-  PERFORM cms.nav_item_create('footer-col-5', 'SCORES', '/scores', v_group);
-  PERFORM cms.nav_item_create('footer-col-5', 'ODR Portal', '/odr-portal', v_group);
-  PERFORM cms.nav_item_create('footer-utility', 'Help & Support', '/support');
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (NULL)::BIGINT, btrim('TRADE & INVEST'), coalesce(nullif(btrim('#'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT)) RETURNING id INTO v_group;
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('Equity'), coalesce(nullif(btrim('/equity'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('IPO'), coalesce(nullif(btrim('/ipo'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('Derivative'), coalesce(nullif(btrim('/derivative'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('Margin Trading Facility'), coalesce(nullif(btrim('/margin-trading-facility'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('Equity SIP'), coalesce(nullif(btrim('/equity-sip'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('ETF'), coalesce(nullif(btrim('/etf'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('Corporate FDs'), coalesce(nullif(btrim('/corporate-fds'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('54EC Bonds'), coalesce(nullif(btrim('/cgs-bond'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('Mutual Fund'), coalesce(nullif(btrim('/mutual-fund'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('NPS'), coalesce(nullif(btrim('/nps'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (NULL)::BIGINT, btrim('OPEN DEMAT ACCOUNT'), coalesce(nullif(btrim('#'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT)) RETURNING id INTO v_group;
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('Open Demat Account'), coalesce(nullif(btrim('/open-account'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('NRI Demat Account'), coalesce(nullif(btrim('/nri-demat-account'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('Corporate Demat Account'), coalesce(nullif(btrim('/corporate-demat-account'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim(('Women''s Demat Account')::TEXT), coalesce(nullif(btrim('/women-s-demat-account'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('Brokerage Plans'), coalesce(nullif(btrim('/brokerage-plans'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')), (v_group)::BIGINT, btrim('Account Opening Process'), coalesce(nullif(btrim('/account-opening-process'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-primary')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (NULL)::BIGINT, btrim('CALCULATORS'), coalesce(nullif(btrim('#'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT)) RETURNING id INTO v_group;
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('MF Returns Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('SIP Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('Lumpsum Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('Step-up SIP Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('SWP Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('FD Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('NPS Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('Home Loan EMI Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('Car Loan EMI Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('CAGR Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('Loan EMI Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('RD Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')), (v_group)::BIGINT, btrim('Retirement Calculator'), coalesce(nullif(btrim('/calculators'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-1')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (NULL)::BIGINT, btrim('MARKETS'), coalesce(nullif(btrim('#'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT)) RETURNING id INTO v_group;
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('Nifty 50'), coalesce(nullif(btrim('/markets/nifty-50'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('Sensex'), coalesce(nullif(btrim('/markets/sensex'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('Bank Nifty'), coalesce(nullif(btrim('/markets/bank-nifty'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('FinNifty'), coalesce(nullif(btrim('/markets/finnifty'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('Midcap'), coalesce(nullif(btrim('/markets/midcap'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('Smallcap'), coalesce(nullif(btrim('/markets/smallcap'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('Gift Nifty'), coalesce(nullif(btrim('/markets/gift-nifty'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('Global Markets'), coalesce(nullif(btrim('/markets/global-markets'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (NULL)::BIGINT, btrim('LOANS'), coalesce(nullif(btrim('#'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT)) RETURNING id INTO v_group;
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('Home Loan'), coalesce(nullif(btrim('/loans/home-loan'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('Car Loan'), coalesce(nullif(btrim('/loans/car-loan'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')), (v_group)::BIGINT, btrim('Education Loan'), coalesce(nullif(btrim('/loans/education-loan'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-2')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (NULL)::BIGINT, btrim('LEARNING CENTRE'), coalesce(nullif(btrim('#'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT)) RETURNING id INTO v_group;
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (v_group)::BIGINT, btrim('Investor Awareness Program'), coalesce(nullif(btrim('/investor-awareness-program'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (v_group)::BIGINT, btrim('Blogs'), coalesce(nullif(btrim('/blogs'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (v_group)::BIGINT, btrim('News'), coalesce(nullif(btrim('/news'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (v_group)::BIGINT, btrim('Research Reports'), coalesce(nullif(btrim('/research-reports'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (v_group)::BIGINT, btrim('Holiday Calendar'), coalesce(nullif(btrim('/holiday-calendar'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (v_group)::BIGINT, btrim('Downloads'), coalesce(nullif(btrim('/downloads'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (NULL)::BIGINT, btrim('INSURANCES'), coalesce(nullif(btrim('#'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT)) RETURNING id INTO v_group;
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (v_group)::BIGINT, btrim('Home Loan'), coalesce(nullif(btrim('/insurance/home-loan'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (v_group)::BIGINT, btrim('Car Loan'), coalesce(nullif(btrim('/insurance/car-loan'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')), (v_group)::BIGINT, btrim('Education Loan'), coalesce(nullif(btrim('/insurance/education-loan'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-3')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (NULL)::BIGINT, btrim('SUPPORT & COMPANY'), coalesce(nullif(btrim('#'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT)) RETURNING id INTO v_group;
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('About us'), coalesce(nullif(btrim('/about-us'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('Contact us'), coalesce(nullif(btrim('/contact-us'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('Careers'), coalesce(nullif(btrim('/careers'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('In the Media'), coalesce(nullif(btrim('/in-the-media'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('Branch Locator'), coalesce(nullif(btrim('/branch-locator'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('CSR'), coalesce(nullif(btrim('/csr'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('Security tips'), coalesce(nullif(btrim('/security-tips'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('Disclaimer'), coalesce(nullif(btrim('/disclaimer'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('Privacy Policy'), coalesce(nullif(btrim('/privacy-policy'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('Cookies Policy'), coalesce(nullif(btrim('/cookies-policy'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('DND Policy'), coalesce(nullif(btrim('/dnd-policy'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('Terms & Conditions'), coalesce(nullif(btrim('/terms-and-conditions'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (NULL)::BIGINT, btrim('USEFUL LINKS'), coalesce(nullif(btrim('#'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT)) RETURNING id INTO v_group;
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('Budget 2026'), coalesce(nullif(btrim('/budget-2026'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('SBI Realty'), coalesce(nullif(btrim('/sso-realty'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('Recovery Module'), coalesce(nullif(btrim('/recovery-module'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('Block Online Access'), coalesce(nullif(btrim('/block-online-access'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('Request for Proposal'), coalesce(nullif(btrim('/request-for-proposal'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('Disclosures'), coalesce(nullif(btrim('/disclosures'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('Announcements'), coalesce(nullif(btrim('/announcements'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('Investor Charter'), coalesce(nullif(btrim('/investor-charter'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('Investor Awareness'), coalesce(nullif(btrim('/investor-awareness'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('SCORES'), coalesce(nullif(btrim('/scores'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')), (v_group)::BIGINT, btrim('ODR Portal'), coalesce(nullif(btrim('/odr-portal'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-5')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
+  INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-utility')), (NULL)::BIGINT, btrim('Help & Support'), coalesce(nullif(btrim('/support'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-utility')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT));
 END
 $seed$;
 
@@ -8146,311 +4220,1400 @@ $seed$;
 -- section shells — the title / subtitle / CTA every fold shares
 -- --------------------------------------------------------------------------
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'market-pulse',
-  p_title               => 'Market Pulse',
-  p_arrow_href          => '#markets',
-  p_arrow_label         => 'All markets'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('market-pulse'))), coalesce('', ''), coalesce('Market Pulse', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('', ''),
+    coalesce('', ''), coalesce('', ''),
+    (NULL)::INTEGER, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce('#markets', '')), ''), coalesce('All markets', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'bento',
-  p_title               => 'Explore our world',
-  p_subtitle            => 'Built for traders and investors',
-  p_subtitle_mobile     => 'Services built for traders and investors'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento'))), coalesce('', ''), coalesce('Explore our world', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('Built for traders and investors', ''),
+    coalesce('Services built for traders and investors', ''), coalesce('', ''),
+    (NULL)::INTEGER, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce('', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'ipos',
-  p_title               => 'IPOs',
-  p_arrow_href          => '#ipos',
-  p_arrow_label         => 'All IPOs'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('ipos'))), coalesce('', ''), coalesce('IPOs', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('', ''),
+    coalesce('', ''), coalesce('', ''),
+    (NULL)::INTEGER, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce('#ipos', '')), ''), coalesce('All IPOs', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'offerings',
-  p_title               => 'Fund It, Protect It',
-  p_subtitle            => 'Financial solutions for more than just investing',
-  p_subtitle_break_after => 5,
-  p_arrow_href          => '#offerings',
-  p_arrow_label         => 'All loans and insurance'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('offerings'))), coalesce('', ''), coalesce('Fund It, Protect It', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('Financial solutions for more than just investing', ''),
+    coalesce('', ''), coalesce('', ''),
+    (NULL)::INTEGER, 5,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce('#offerings', '')), ''), coalesce('All loans and insurance', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'purpose',
-  p_title               => 'Invest with a purpose',
-  p_subtitle            => 'SBI Securities helps you build a plan and the wealth to match it.',
-  p_title_break_after   => 2,
-  p_subtitle_break_after => 7,
-  p_arrow_href          => '#goals',
-  p_arrow_label         => 'All investment goals'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('purpose'))), coalesce('', ''), coalesce('Invest with a purpose', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('SBI Securities helps you build a plan and the wealth to match it.', ''),
+    coalesce('', ''), coalesce('', ''),
+    2, 7,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce('#goals', '')), ''), coalesce('All investment goals', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'platform',
-  p_title               => 'Next-gen Investment Platform',
-  p_subtitle            => 'Trade, invest, and grow — all in one place.',
-  p_title_break_after   => 1,
-  p_subtitle_break_after => 7
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('platform'))), coalesce('', ''), coalesce('Next-gen Investment Platform', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('Trade, invest, and grow — all in one place.', ''),
+    coalesce('', ''), coalesce('', ''),
+    1, 7,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce('', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'research',
-  p_title               => 'Analysis you can trust',
-  p_title_break_after   => 2,
-  p_arrow_href          => '#research-reports',
-  p_arrow_label         => 'All research reports'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('research'))), coalesce('', ''), coalesce('Analysis you can trust', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('', ''),
+    coalesce('', ''), coalesce('', ''),
+    2, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce('#research-reports', '')), ''), coalesce('All research reports', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'news',
-  p_title               => 'Your Daily Market Digest',
-  p_subtitle            => 'Stay on top of the markets',
-  p_title_break_after   => 2,
-  p_arrow_href          => '#news',
-  p_arrow_label         => 'All market news'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news'))), coalesce('', ''), coalesce('Your Daily Market Digest', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('Stay on top of the markets', ''),
+    coalesce('', ''), coalesce('', ''),
+    2, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce('#news', '')), ''), coalesce('All market news', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'learn',
-  p_title               => 'Learn before you invest',
-  p_title_break_after   => 2
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('learn'))), coalesce('', ''), coalesce('Learn before you invest', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('', ''),
+    coalesce('', ''), coalesce('', ''),
+    2, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce('', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'testimonials',
-  p_title               => 'Testimonials'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('testimonials'))), coalesce('', ''), coalesce('Testimonials', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('', ''),
+    coalesce('', ''), coalesce('', ''),
+    (NULL)::INTEGER, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce('', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'pricing',
-  p_title               => 'Pricing Plans',
-  p_arrow_href          => '#pricing',
-  p_arrow_label         => 'All pricing plans'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('pricing'))), coalesce('', ''), coalesce('Pricing Plans', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('', ''),
+    coalesce('', ''), coalesce('', ''),
+    (NULL)::INTEGER, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce('#pricing', '')), ''), coalesce('All pricing plans', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'faq',
-  p_title               => 'Frequently Asked Questions',
-  p_title_break_after   => 2,
-  p_cta_label           => 'View All FAQs',
-  p_cta_href            => '#faqs'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('faq'))), coalesce('', ''), coalesce('Frequently Asked Questions', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('', ''),
+    coalesce('', ''), coalesce('', ''),
+    2, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('View All FAQs', ''), coalesce('', ''),
+    nullif(btrim(coalesce('#faqs', '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce('', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'app-promo',
-  p_title               => 'Stop Scrolling, Start investing!',
-  p_title_break_after   => 2
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('app-promo'))), coalesce('', ''), coalesce('Stop Scrolling, Start investing!', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('', ''),
+    coalesce('', ''), coalesce('', ''),
+    2, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce('', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
-SELECT cms.section_block_update(
-  p_page_slug           => 'home',
-  p_section_key         => 'sticky-nudge',
-  p_title               => 'Smart investing starts here'
-);
+INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('sticky-nudge'))), coalesce('', ''), coalesce('Smart investing starts here', ''),
+    coalesce(('{}')::TEXT[], '{}'), coalesce('', ''),
+    coalesce('', ''), coalesce('', ''),
+    (NULL)::INTEGER, (NULL)::INTEGER,
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    coalesce('', ''), coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, TRUE),
+    coalesce('', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(FALSE, FALSE),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce('', ''),
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+    eyebrow                    = EXCLUDED.eyebrow,
+    title                      = EXCLUDED.title,
+    title_lines                = EXCLUDED.title_lines,
+    subtitle                   = EXCLUDED.subtitle,
+    subtitle_mobile            = EXCLUDED.subtitle_mobile,
+    description                = EXCLUDED.description,
+    title_break_after          = EXCLUDED.title_break_after,
+    subtitle_break_after       = EXCLUDED.subtitle_break_after,
+    align                      = EXCLUDED.align,
+    tone                       = EXCLUDED.tone,
+    cta_label                  = EXCLUDED.cta_label,
+    cta_label_mobile           = EXCLUDED.cta_label_mobile,
+    cta_href                   = EXCLUDED.cta_href,
+    cta_visible                = EXCLUDED.cta_visible,
+    secondary_cta_label        = EXCLUDED.secondary_cta_label,
+    secondary_cta_href         = EXCLUDED.secondary_cta_href,
+    secondary_cta_visible      = EXCLUDED.secondary_cta_visible,
+    arrow_href                 = EXCLUDED.arrow_href,
+    arrow_label                = EXCLUDED.arrow_label,
+    image_media_id             = EXCLUDED.image_media_id,
+    image_mobile_media_id      = EXCLUDED.image_mobile_media_id,
+    background_media_id        = EXCLUDED.background_media_id,
+    background_mobile_media_id = EXCLUDED.background_mobile_media_id,
+    background_color           = EXCLUDED.background_color;
 
 -- --------------------------------------------------------------------------
 -- market pulse — MARKET_PULSE
 -- --------------------------------------------------------------------------
-DELETE FROM cms.ticker_items WHERE section_id = cms.section_id_for('home', 'market-pulse');
-SELECT cms.ticker_create(cms.section_id_for('home', 'market-pulse'), 'NIFTY 50', '24,456.90', '30.00 %', 'up', 1);
-SELECT cms.ticker_create(cms.section_id_for('home', 'market-pulse'), 'NIFTY BANK', '56,755.60', '0.58%', 'down', 2);
-SELECT cms.ticker_create(cms.section_id_for('home', 'market-pulse'), 'BSE Sensex', '24,456.90', '28.00 %', 'up', 3);
-SELECT cms.ticker_create(cms.section_id_for('home', 'market-pulse'), 'GIFT NIFTY', '56,755.60', '1.58%', 'down', 4);
+DELETE FROM cms.ticker_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('market-pulse'));
+INSERT INTO cms.ticker_items (section_id, name, price, change, direction, display_order)
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('market-pulse')))::BIGINT, btrim('NIFTY 50'), coalesce('24,456.90', ''), coalesce('30.00 %', ''),
+    coalesce(nullif(btrim('up'), ''), 'up'),
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ticker_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('market-pulse')))::BIGINT))
+  );
+INSERT INTO cms.ticker_items (section_id, name, price, change, direction, display_order)
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('market-pulse')))::BIGINT, btrim('NIFTY BANK'), coalesce('56,755.60', ''), coalesce('0.58%', ''),
+    coalesce(nullif(btrim('down'), ''), 'up'),
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ticker_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('market-pulse')))::BIGINT))
+  );
+INSERT INTO cms.ticker_items (section_id, name, price, change, direction, display_order)
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('market-pulse')))::BIGINT, btrim('BSE Sensex'), coalesce('24,456.90', ''), coalesce('28.00 %', ''),
+    coalesce(nullif(btrim('up'), ''), 'up'),
+    coalesce(3,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ticker_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('market-pulse')))::BIGINT))
+  );
+INSERT INTO cms.ticker_items (section_id, name, price, change, direction, display_order)
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('market-pulse')))::BIGINT, btrim('GIFT NIFTY'), coalesce('56,755.60', ''), coalesce('1.58%', ''),
+    coalesce(nullif(btrim('down'), ''), 'up'),
+    coalesce(4,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ticker_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('market-pulse')))::BIGINT))
+  );
 
 -- --------------------------------------------------------------------------
 -- explore our world — BENTO
 -- --------------------------------------------------------------------------
 -- BENTO.marginTrading.deposit and .buyingPower are not stored: that copy is
 -- baked into margin-scale.png and nothing renders the constants (design §9).
-DELETE FROM cms.bento_cards WHERE section_id = cms.section_id_for('home', 'bento');
-DELETE FROM cms.stat_items  WHERE section_id = cms.section_id_for('home', 'bento');
-SELECT cms.bento_card_create(cms.section_id_for('home', 'bento'), 'margin-trading', ARRAY['Margin trading at 0%', 'for 23 trading days'], NULL,
-  'Upto', '4x', 'Leverage',
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/bento/margin-scale.png'), NULL, 1);
-SELECT cms.bento_card_create(cms.section_id_for('home', 'bento'), 'nri', ARRAY['NRI Demat Account', 'Investing without', 'boundaries'], NULL,
-  NULL, NULL, NULL,
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/bento/nri-globe.png'), (SELECT id FROM cms.media_assets WHERE url = '/figma/bento/nri-phone.png'), 2);
-SELECT cms.bento_card_create(cms.section_id_for('home', 'bento'), 'support', ARRAY['Get instant support', 'In-person or online,', 'your choice'], NULL,
-  NULL, NULL, NULL,
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/bento/support-india.png'), NULL, 3);
-SELECT cms.bento_card_create(cms.section_id_for('home', 'bento'), 'baskets', ARRAY['Introducing research', 'backed MTF Baskets'], NULL,
-  NULL, NULL, NULL,
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/bento/baskets-chart.png'), (SELECT id FROM cms.media_assets WHERE url = '/figma/bento/baskets-phone.png'), 4);
-SELECT cms.stat_create(cms.section_id_for('home', 'bento'), '20+', 'Virtual Branches',
-  ARRAY['Virtual', 'Branches'], '', NULL, 'support', 1);
-SELECT cms.stat_create(cms.section_id_for('home', 'bento'), '130+', 'Physical Branches',
-  ARRAY['Physical', 'Branches'], '', NULL, 'support', 2);
+DELETE FROM cms.bento_cards WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento'));
+DELETE FROM cms.stat_items  WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento'));
+INSERT INTO cms.bento_cards (
+    section_id, card_key, title_lines, href,
+    leverage_upto, leverage_value, leverage_label,
+    art_media_id, art_secondary_media_id, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT, btrim('margin-trading'), coalesce((ARRAY['Margin trading at 0%', 'for 23 trading days'])::TEXT[], '{}'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce('Upto', '')), ''),
+    nullif(btrim(coalesce('4x', '')), ''),
+    nullif(btrim(coalesce('Leverage', '')), ''),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/bento/margin-scale.png'))::BIGINT, (NULL)::BIGINT,
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.bento_cards WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT))
+  );
+INSERT INTO cms.bento_cards (
+    section_id, card_key, title_lines, href,
+    leverage_upto, leverage_value, leverage_label,
+    art_media_id, art_secondary_media_id, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT, btrim('nri'), coalesce((ARRAY['NRI Demat Account', 'Investing without', 'boundaries'])::TEXT[], '{}'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/bento/nri-globe.png'))::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/bento/nri-phone.png'))::BIGINT,
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.bento_cards WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT))
+  );
+INSERT INTO cms.bento_cards (
+    section_id, card_key, title_lines, href,
+    leverage_upto, leverage_value, leverage_label,
+    art_media_id, art_secondary_media_id, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT, btrim('support'), coalesce((ARRAY['Get instant support', 'In-person or online,', 'your choice'])::TEXT[], '{}'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/bento/support-india.png'))::BIGINT, (NULL)::BIGINT,
+    coalesce(3,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.bento_cards WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT))
+  );
+INSERT INTO cms.bento_cards (
+    section_id, card_key, title_lines, href,
+    leverage_upto, leverage_value, leverage_label,
+    art_media_id, art_secondary_media_id, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT, btrim('baskets'), coalesce((ARRAY['Introducing research', 'backed MTF Baskets'])::TEXT[], '{}'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/bento/baskets-chart.png'))::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/bento/baskets-phone.png'))::BIGINT,
+    coalesce(4,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.bento_cards WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT))
+  );
+INSERT INTO cms.stat_items (
+    section_id, owner_key, value, label, label_lines, description, icon_media_id, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT, coalesce(nullif(btrim('support'), ''), 'default'),
+    btrim('20+'), coalesce('Virtual Branches', ''), coalesce((ARRAY['Virtual', 'Branches'])::TEXT[], '{}'),
+    coalesce('', ''), (NULL)::BIGINT,
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.stat_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT))
+  );
+INSERT INTO cms.stat_items (
+    section_id, owner_key, value, label, label_lines, description, icon_media_id, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT, coalesce(nullif(btrim('support'), ''), 'default'),
+    btrim('130+'), coalesce('Physical Branches', ''), coalesce((ARRAY['Physical', 'Branches'])::TEXT[], '{}'),
+    coalesce('', ''), (NULL)::BIGINT,
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.stat_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('bento')))::BIGINT))
+  );
 
 -- --------------------------------------------------------------------------
 -- IPOs — IPO_TABS, IPOS
 -- --------------------------------------------------------------------------
 -- Deleting the tabs cascades to their items, so a rerun cannot leave last
 -- run's rows orphaned under a renamed tab.
-DELETE FROM cms.section_tabs WHERE section_id = cms.section_id_for('home', 'ipos');
+DELETE FROM cms.section_tabs WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('ipos'));
 DO $seed$
 DECLARE v_tab BIGINT;
 BEGIN
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'ipos'), 'open-ipos', 'Open IPOs', NULL, NULL, 1)).id;
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 1);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 2);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 3);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 4);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 5);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 6);
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'ipos'), 'upcoming-ipos', 'Upcoming IPOs', NULL, NULL, 2)).id;
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 1);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 2);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 3);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 4);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 5);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 6);
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'ipos'), 'listed-ipos', 'Listed IPOs', NULL, NULL, 3)).id;
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 1);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 2);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 3);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 4);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 5);
-  PERFORM cms.ipo_create(v_tab, 'Metallic Technoforge Ltd.', 'Open',
-    '21-26 July 2026', '₹72 - ₹77', '167cr',
-    '13,800', '/100 Shares',
-    'This IPO will list on', '28 July 2026',
-    'Application closes on', '26 July 2026',
-    'Apply', 'Know More', NULL, NULL, 6);
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('ipos')))::BIGINT, btrim('open-ipos'), btrim('Open IPOs'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('ipos')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(3,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(4,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(5,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(6,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('ipos')))::BIGINT, btrim('upcoming-ipos'), btrim('Upcoming IPOs'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('ipos')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(3,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(4,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(5,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(6,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('ipos')))::BIGINT, btrim('listed-ipos'), btrim('Listed IPOs'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(3,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('ipos')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(3,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(4,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(5,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
+  INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('Metallic Technoforge Ltd.'), coalesce('Open', ''), coalesce('21-26 July 2026', ''),
+    coalesce('₹72 - ₹77', ''), coalesce('167cr', ''),
+    coalesce('13,800', ''), coalesce('/100 Shares', ''),
+    coalesce('This IPO will list on', ''), coalesce('28 July 2026', ''),
+    coalesce('Application closes on', ''), coalesce('26 July 2026', ''),
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    coalesce(6,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.ipo_items WHERE tab_id = (v_tab)::BIGINT))
+  );
 END
 $seed$;
 
 -- --------------------------------------------------------------------------
 -- fund it, protect it — OFFERINGS_TABS, LOANS, INSURANCE
 -- --------------------------------------------------------------------------
-DELETE FROM cms.section_tabs WHERE section_id = cms.section_id_for('home', 'offerings');
+DELETE FROM cms.section_tabs WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('offerings'));
 DO $seed$
 DECLARE v_tab BIGINT;
 BEGIN
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'offerings'), 'loans', 'Loans', NULL, NULL, 1)).id;
-  PERFORM cms.offering_create(v_tab, 'home-loan', 'Home Loan',
-    'Turn your dream home into reality.', 'Interest starts from ', '7.25% p.a.',
-    'Get Started', 'Explore', NULL, 2,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/home-loan.svg'), (SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/mobile/home-loan.svg'), 1);
-  PERFORM cms.offering_create(v_tab, 'education-loan', 'Education Loan',
-    'Because your ambitions shouldn''t wait.', 'Study in ', 'India and abroad.',
-    'Get Started', 'Explore', NULL, 1,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/education-loan.svg'), (SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/mobile/education-loan.svg'), 2);
-  PERFORM cms.offering_create(v_tab, 'car-loan', 'Car Loan',
-    'Drive home your dream car.', 'Up to ', '100% financing.',
-    'Get Started', 'Explore', NULL, 3,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/car-loan.svg'), (SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/mobile/car-loan.svg'), 3);
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'offerings'), 'insurance', 'Insurance', NULL, NULL, 2)).id;
-  PERFORM cms.offering_create(v_tab, 'life-insurance', 'Life Insurance',
-    'Protect what matters most.', '', 'Cover your family''s future.',
-    'Get Started', 'Explore', NULL, 1,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/life-insurance.png'), NULL, 1);
-  PERFORM cms.offering_create(v_tab, 'health-insurance', 'Health Insurance',
-    'Care without the cost worry.', '', 'Cashless hospital network.',
-    'Get Started', 'Explore', NULL, 2,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/health-insurance.png'), NULL, 2);
-  PERFORM cms.offering_create(v_tab, 'term-insurance', 'Term Insurance',
-    'High cover, low premium.', '', 'Secure them for the long run.',
-    'Get Started', 'Explore', NULL, 3,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/term-insurance.png'), NULL, 3);
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('offerings')))::BIGINT, btrim('loans'), btrim('Loans'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('offerings')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.offering_cards (
+    tab_id, slug, title, lede, highlight_lead, highlight,
+    cta_label, cta_label_mobile, cta_href, mobile_order,
+    art_media_id, art_mobile_media_id, display_order, cta_new_tab
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('home-loan'), btrim('Home Loan'), coalesce('Turn your dream home into reality.', ''),
+    coalesce('Interest starts from ', ''), coalesce('7.25% p.a.', ''),
+    coalesce('Get Started', ''), coalesce('Explore', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(2, 0),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/home-loan.svg'))::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/mobile/home-loan.svg'))::BIGINT,
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.offering_cards WHERE tab_id = (v_tab)::BIGINT)),
+    coalesce(FALSE, FALSE)
+  );
+  INSERT INTO cms.offering_cards (
+    tab_id, slug, title, lede, highlight_lead, highlight,
+    cta_label, cta_label_mobile, cta_href, mobile_order,
+    art_media_id, art_mobile_media_id, display_order, cta_new_tab
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('education-loan'), btrim('Education Loan'), coalesce(('Because your ambitions shouldn''t wait.')::TEXT, ''),
+    coalesce('Study in ', ''), coalesce('India and abroad.', ''),
+    coalesce('Get Started', ''), coalesce('Explore', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(1, 0),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/education-loan.svg'))::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/mobile/education-loan.svg'))::BIGINT,
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.offering_cards WHERE tab_id = (v_tab)::BIGINT)),
+    coalesce(FALSE, FALSE)
+  );
+  INSERT INTO cms.offering_cards (
+    tab_id, slug, title, lede, highlight_lead, highlight,
+    cta_label, cta_label_mobile, cta_href, mobile_order,
+    art_media_id, art_mobile_media_id, display_order, cta_new_tab
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('car-loan'), btrim('Car Loan'), coalesce('Drive home your dream car.', ''),
+    coalesce('Up to ', ''), coalesce('100% financing.', ''),
+    coalesce('Get Started', ''), coalesce('Explore', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(3, 0),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/car-loan.svg'))::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/mobile/car-loan.svg'))::BIGINT,
+    coalesce(3,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.offering_cards WHERE tab_id = (v_tab)::BIGINT)),
+    coalesce(FALSE, FALSE)
+  );
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('offerings')))::BIGINT, btrim('insurance'), btrim('Insurance'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('offerings')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.offering_cards (
+    tab_id, slug, title, lede, highlight_lead, highlight,
+    cta_label, cta_label_mobile, cta_href, mobile_order,
+    art_media_id, art_mobile_media_id, display_order, cta_new_tab
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('life-insurance'), btrim('Life Insurance'), coalesce('Protect what matters most.', ''),
+    coalesce('', ''), coalesce(('Cover your family''s future.')::TEXT, ''),
+    coalesce('Get Started', ''), coalesce('Explore', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(1, 0),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/life-insurance.png'))::BIGINT, (NULL)::BIGINT,
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.offering_cards WHERE tab_id = (v_tab)::BIGINT)),
+    coalesce(FALSE, FALSE)
+  );
+  INSERT INTO cms.offering_cards (
+    tab_id, slug, title, lede, highlight_lead, highlight,
+    cta_label, cta_label_mobile, cta_href, mobile_order,
+    art_media_id, art_mobile_media_id, display_order, cta_new_tab
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('health-insurance'), btrim('Health Insurance'), coalesce('Care without the cost worry.', ''),
+    coalesce('', ''), coalesce('Cashless hospital network.', ''),
+    coalesce('Get Started', ''), coalesce('Explore', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(2, 0),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/health-insurance.png'))::BIGINT, (NULL)::BIGINT,
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.offering_cards WHERE tab_id = (v_tab)::BIGINT)),
+    coalesce(FALSE, FALSE)
+  );
+  INSERT INTO cms.offering_cards (
+    tab_id, slug, title, lede, highlight_lead, highlight,
+    cta_label, cta_label_mobile, cta_href, mobile_order,
+    art_media_id, art_mobile_media_id, display_order, cta_new_tab
+  )
+  VALUES (
+    (v_tab)::BIGINT, btrim('term-insurance'), btrim('Term Insurance'), coalesce('High cover, low premium.', ''),
+    coalesce('', ''), coalesce('Secure them for the long run.', ''),
+    coalesce('Get Started', ''), coalesce('Explore', ''),
+    nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(3, 0),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/term-insurance.png'))::BIGINT, (NULL)::BIGINT,
+    coalesce(3,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.offering_cards WHERE tab_id = (v_tab)::BIGINT)),
+    coalesce(FALSE, FALSE)
+  );
 END
 $seed$;
 
@@ -8460,30 +5623,86 @@ $seed$;
 -- Artwork is derived from the slug today (`/figma/purpose/${slug}.png`).
 -- Each card gets an explicit reference instead, so an editor can swap one
 -- image without renaming a file. The files pointed at are the same ones.
-DELETE FROM cms.purpose_cards WHERE section_id = cms.section_id_for('home', 'purpose');
+DELETE FROM cms.purpose_cards WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('purpose'));
 DO $seed$
 DECLARE v_card BIGINT;
 BEGIN
-  v_card := (cms.purpose_card_create(cms.section_id_for('home', 'purpose'), 'retirement',
-    'Retirement planning', 'Start early, retire rich.', 'Plan My Retirement', NULL,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/purpose/retirement.png'), 1)).id;
-  PERFORM cms.purpose_point_create(v_card, 'Systematic retirement investment plans', 1);
-  PERFORM cms.purpose_point_create(v_card, 'Tax-efficient wealth accumulation', 2);
-  v_card := (cms.purpose_card_create(cms.section_id_for('home', 'purpose'), 'wealth',
-    'Wealth creation', 'Grow your money with a disciplined strategy', 'Explore Strategy', NULL,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/purpose/wealth.png'), 2)).id;
-  PERFORM cms.purpose_point_create(v_card, 'Equity, mutual funds, and more', 1);
-  PERFORM cms.purpose_point_create(v_card, 'Expert-curated portfolios', 2);
-  v_card := (cms.purpose_card_create(cms.section_id_for('home', 'purpose'), 'education',
-    'Fund your education', 'Give your child the best education', 'Start SIP', NULL,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/purpose/education.png'), 3)).id;
-  PERFORM cms.purpose_point_create(v_card, 'Start a SIP as low as ₹500/month', 1);
-  PERFORM cms.purpose_point_create(v_card, 'Goal-based investment tracker', 2);
-  v_card := (cms.purpose_card_create(cms.section_id_for('home', 'purpose'), 'home',
-    'Buy a home', 'Your dream home is closer than you think', 'Get Started', NULL,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/purpose/home.png'), 4)).id;
-  PERFORM cms.purpose_point_create(v_card, 'Tailored savings and investment mix', 1);
-  PERFORM cms.purpose_point_create(v_card, 'Home loan guidance included', 2);
+  INSERT INTO cms.purpose_cards (section_id, slug, title, lede, cta_label, cta_href, art_media_id, display_order, cta_new_tab)
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('purpose')))::BIGINT, btrim('retirement'), btrim('Retirement planning'), coalesce('Start early, retire rich.', ''),
+    coalesce('Plan My Retirement', ''), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/purpose/retirement.png'))::BIGINT,
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.purpose_cards WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('purpose')))::BIGINT)),
+    coalesce(FALSE, FALSE)
+  ) RETURNING id INTO v_card;
+  INSERT INTO cms.purpose_card_points (card_id, text, display_order)
+  VALUES ((v_card)::BIGINT, btrim('Systematic retirement investment plans'),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.purpose_card_points WHERE card_id = (v_card)::BIGINT)));
+  INSERT INTO cms.purpose_card_points (card_id, text, display_order)
+  VALUES ((v_card)::BIGINT, btrim('Tax-efficient wealth accumulation'),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.purpose_card_points WHERE card_id = (v_card)::BIGINT)));
+  INSERT INTO cms.purpose_cards (section_id, slug, title, lede, cta_label, cta_href, art_media_id, display_order, cta_new_tab)
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('purpose')))::BIGINT, btrim('wealth'), btrim('Wealth creation'), coalesce('Grow your money with a disciplined strategy', ''),
+    coalesce('Explore Strategy', ''), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/purpose/wealth.png'))::BIGINT,
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.purpose_cards WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('purpose')))::BIGINT)),
+    coalesce(FALSE, FALSE)
+  ) RETURNING id INTO v_card;
+  INSERT INTO cms.purpose_card_points (card_id, text, display_order)
+  VALUES ((v_card)::BIGINT, btrim('Equity, mutual funds, and more'),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.purpose_card_points WHERE card_id = (v_card)::BIGINT)));
+  INSERT INTO cms.purpose_card_points (card_id, text, display_order)
+  VALUES ((v_card)::BIGINT, btrim('Expert-curated portfolios'),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.purpose_card_points WHERE card_id = (v_card)::BIGINT)));
+  INSERT INTO cms.purpose_cards (section_id, slug, title, lede, cta_label, cta_href, art_media_id, display_order, cta_new_tab)
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('purpose')))::BIGINT, btrim('education'), btrim('Fund your education'), coalesce('Give your child the best education', ''),
+    coalesce('Start SIP', ''), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/purpose/education.png'))::BIGINT,
+    coalesce(3,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.purpose_cards WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('purpose')))::BIGINT)),
+    coalesce(FALSE, FALSE)
+  ) RETURNING id INTO v_card;
+  INSERT INTO cms.purpose_card_points (card_id, text, display_order)
+  VALUES ((v_card)::BIGINT, btrim('Start a SIP as low as ₹500/month'),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.purpose_card_points WHERE card_id = (v_card)::BIGINT)));
+  INSERT INTO cms.purpose_card_points (card_id, text, display_order)
+  VALUES ((v_card)::BIGINT, btrim('Goal-based investment tracker'),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.purpose_card_points WHERE card_id = (v_card)::BIGINT)));
+  INSERT INTO cms.purpose_cards (section_id, slug, title, lede, cta_label, cta_href, art_media_id, display_order, cta_new_tab)
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('purpose')))::BIGINT, btrim('home'), btrim('Buy a home'), coalesce('Your dream home is closer than you think', ''),
+    coalesce('Get Started', ''), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/purpose/home.png'))::BIGINT,
+    coalesce(4,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.purpose_cards WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('purpose')))::BIGINT)),
+    coalesce(FALSE, FALSE)
+  ) RETURNING id INTO v_card;
+  INSERT INTO cms.purpose_card_points (card_id, text, display_order)
+  VALUES ((v_card)::BIGINT, btrim('Tailored savings and investment mix'),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.purpose_card_points WHERE card_id = (v_card)::BIGINT)));
+  INSERT INTO cms.purpose_card_points (card_id, text, display_order)
+  VALUES ((v_card)::BIGINT, btrim('Home loan guidance included'),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.purpose_card_points WHERE card_id = (v_card)::BIGINT)));
 END
 $seed$;
 
@@ -8492,24 +5711,94 @@ $seed$;
 -- --------------------------------------------------------------------------
 -- The per-tab Smart Animate timing is stored on the tab, because it differs
 -- between the two and is read off the Figma reactions, not chosen here.
-DELETE FROM cms.section_tabs WHERE section_id = cms.section_id_for('home', 'platform');
+DELETE FROM cms.section_tabs WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('platform'));
 DO $seed$
 DECLARE v_tab BIGINT;
 BEGIN
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'platform'), 'mobile-application', 'Mobile Application', 1022, 'cubic-bezier(0.25, 0.9, 0.35, 1)', 1)).id;
-  PERFORM cms.platform_step_create(v_tab, 'Real-time position tracking', 'Monitor open positions, live P&L, price movements, quantities, and order status in real time, all from one unified view.', 1);
-  PERFORM cms.platform_step_create(v_tab, 'Instant UPI funding', 'Add funds instantly through UPI and get your trading account ready to place orders without waiting for manual processing.', 2);
-  PERFORM cms.platform_step_create(v_tab, 'Research calls', 'Get expert market insights and actionable stock recommendations to support smarter trading decisions.', 3);
-  PERFORM cms.platform_panel_create(v_tab, (SELECT id FROM cms.media_assets WHERE url = '/figma/platform/app-panel.png'), 0, 1);
-  PERFORM cms.platform_panel_create(v_tab, (SELECT id FROM cms.media_assets WHERE url = '/figma/platform/app-panel.png'), 1, 2);
-  PERFORM cms.platform_panel_create(v_tab, (SELECT id FROM cms.media_assets WHERE url = '/figma/platform/app-panel.png'), 2, 3);
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'platform'), 'trading-terminal', 'Trading terminal', 128, 'cubic-bezier(0.25, 0.9, 0.35, 1)', 2)).id;
-  PERFORM cms.platform_step_create(v_tab, '4x E-Margin', 'Trade with up to 4x margin on eligible stocks, giving you greater buying power and flexibility with less upfront capital.', 1);
-  PERFORM cms.platform_step_create(v_tab, 'After Market Orders', 'Place buy or sell orders outside regular market hours and have them queued for execution when the market opens.', 2);
-  PERFORM cms.platform_step_create(v_tab, 'Screeners', 'Find the right stocks faster with powerful filters and custom criteria to identify opportunities based on your trading strategy.', 3);
-  PERFORM cms.platform_panel_create(v_tab, (SELECT id FROM cms.media_assets WHERE url = '/figma/platform/terminal-panel.png'), 0, 1);
-  PERFORM cms.platform_panel_create(v_tab, (SELECT id FROM cms.media_assets WHERE url = '/figma/platform/terminal-panel.png'), 1, 2);
-  PERFORM cms.platform_panel_create(v_tab, (SELECT id FROM cms.media_assets WHERE url = '/figma/platform/terminal-panel.png'), 2, 3);
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('platform')))::BIGINT, btrim('mobile-application'), btrim('Mobile Application'),
+    1022, nullif(btrim(coalesce('cubic-bezier(0.25, 0.9, 0.35, 1)', '')), ''),
+    
+    
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('platform')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.platform_steps (tab_id, title, body, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Real-time position tracking'), coalesce('Monitor open positions, live P&L, price movements, quantities, and order status in real time, all from one unified view.', ''),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.platform_steps WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.platform_steps (tab_id, title, body, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Instant UPI funding'), coalesce('Add funds instantly through UPI and get your trading account ready to place orders without waiting for manual processing.', ''),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.platform_steps WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.platform_steps (tab_id, title, body, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Research calls'), coalesce('Get expert market insights and actionable stock recommendations to support smarter trading decisions.', ''),
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.platform_steps WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.platform_panels (tab_id, media_id, step_index, display_order)
+  VALUES ((v_tab)::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/platform/app-panel.png'))::BIGINT, coalesce(0, 0),
+          coalesce(1, coalesce(0, 0) + 1))
+  ON CONFLICT (tab_id, step_index) DO UPDATE
+     SET media_id = EXCLUDED.media_id, display_order = EXCLUDED.display_order;
+  INSERT INTO cms.platform_panels (tab_id, media_id, step_index, display_order)
+  VALUES ((v_tab)::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/platform/app-panel.png'))::BIGINT, coalesce(1, 0),
+          coalesce(2, coalesce(1, 0) + 1))
+  ON CONFLICT (tab_id, step_index) DO UPDATE
+     SET media_id = EXCLUDED.media_id, display_order = EXCLUDED.display_order;
+  INSERT INTO cms.platform_panels (tab_id, media_id, step_index, display_order)
+  VALUES ((v_tab)::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/platform/app-panel.png'))::BIGINT, coalesce(2, 0),
+          coalesce(3, coalesce(2, 0) + 1))
+  ON CONFLICT (tab_id, step_index) DO UPDATE
+     SET media_id = EXCLUDED.media_id, display_order = EXCLUDED.display_order;
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('platform')))::BIGINT, btrim('trading-terminal'), btrim('Trading terminal'),
+    128, nullif(btrim(coalesce('cubic-bezier(0.25, 0.9, 0.35, 1)', '')), ''),
+    
+    
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('platform')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.platform_steps (tab_id, title, body, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('4x E-Margin'), coalesce('Trade with up to 4x margin on eligible stocks, giving you greater buying power and flexibility with less upfront capital.', ''),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.platform_steps WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.platform_steps (tab_id, title, body, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('After Market Orders'), coalesce('Place buy or sell orders outside regular market hours and have them queued for execution when the market opens.', ''),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.platform_steps WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.platform_steps (tab_id, title, body, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Screeners'), coalesce('Find the right stocks faster with powerful filters and custom criteria to identify opportunities based on your trading strategy.', ''),
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.platform_steps WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.platform_panels (tab_id, media_id, step_index, display_order)
+  VALUES ((v_tab)::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/platform/terminal-panel.png'))::BIGINT, coalesce(0, 0),
+          coalesce(1, coalesce(0, 0) + 1))
+  ON CONFLICT (tab_id, step_index) DO UPDATE
+     SET media_id = EXCLUDED.media_id, display_order = EXCLUDED.display_order;
+  INSERT INTO cms.platform_panels (tab_id, media_id, step_index, display_order)
+  VALUES ((v_tab)::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/platform/terminal-panel.png'))::BIGINT, coalesce(1, 0),
+          coalesce(2, coalesce(1, 0) + 1))
+  ON CONFLICT (tab_id, step_index) DO UPDATE
+     SET media_id = EXCLUDED.media_id, display_order = EXCLUDED.display_order;
+  INSERT INTO cms.platform_panels (tab_id, media_id, step_index, display_order)
+  VALUES ((v_tab)::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/platform/terminal-panel.png'))::BIGINT, coalesce(2, 0),
+          coalesce(3, coalesce(2, 0) + 1))
+  ON CONFLICT (tab_id, step_index) DO UPDATE
+     SET media_id = EXCLUDED.media_id, display_order = EXCLUDED.display_order;
 END
 $seed$;
 
@@ -8518,104 +5807,314 @@ $seed$;
 -- --------------------------------------------------------------------------
 -- Cover art is picked by index today (`report-${i + 1}.png`); stored per row
 -- here for the same reason as the purpose cards.
-DELETE FROM cms.section_tabs WHERE section_id = cms.section_id_for('home', 'research');
+DELETE FROM cms.section_tabs WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('research'));
 DO $seed$
 DECLARE v_tab BIGINT;
 BEGIN
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'research'), 'fundamental-research', 'Fundamental Research', NULL, NULL, 1)).id;
-  PERFORM cms.research_create(v_tab, 'SSL Morning Update', 'Morning Report',
-    '2026-07-28', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-1.png'), 1);
-  PERFORM cms.research_create(v_tab, 'Macro Trends Monthly Economic Report', 'Monthly Report',
-    '2026-07-26', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-2.png'), 2);
-  PERFORM cms.research_create(v_tab, 'Thematic Report - Rockstars of 4QFY26 Result', 'Thematic Report',
-    '2026-07-17', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-3.png'), 3);
-  PERFORM cms.research_create(v_tab, 'SBI Securities Weekly Wrap', 'Weekly Report',
-    '2026-07-10', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-4.png'), 4);
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'research'), 'technical-research', 'Technical Research', NULL, NULL, 2)).id;
-  PERFORM cms.research_create(v_tab, 'SSL Morning Update', 'Morning Report',
-    '2026-07-28', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-1.png'), 1);
-  PERFORM cms.research_create(v_tab, 'Macro Trends Monthly Economic Report', 'Monthly Report',
-    '2026-07-26', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-2.png'), 2);
-  PERFORM cms.research_create(v_tab, 'Thematic Report - Rockstars of 4QFY26 Result', 'Thematic Report',
-    '2026-07-17', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-3.png'), 3);
-  PERFORM cms.research_create(v_tab, 'SBI Securities Weekly Wrap', 'Weekly Report',
-    '2026-07-10', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-4.png'), 4);
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('research')))::BIGINT, btrim('fundamental-research'), btrim('Fundamental Research'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('research')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('SSL Morning Update'), coalesce('Morning Report', ''),
+          coalesce(('2026-07-28')::DATE, (now() AT TIME ZONE 'Asia/Kolkata')::DATE),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-1.png'))::BIGINT,
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.research_reports WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Macro Trends Monthly Economic Report'), coalesce('Monthly Report', ''),
+          coalesce(('2026-07-26')::DATE, (now() AT TIME ZONE 'Asia/Kolkata')::DATE),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-2.png'))::BIGINT,
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.research_reports WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Thematic Report - Rockstars of 4QFY26 Result'), coalesce('Thematic Report', ''),
+          coalesce(('2026-07-17')::DATE, (now() AT TIME ZONE 'Asia/Kolkata')::DATE),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-3.png'))::BIGINT,
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.research_reports WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('SBI Securities Weekly Wrap'), coalesce('Weekly Report', ''),
+          coalesce(('2026-07-10')::DATE, (now() AT TIME ZONE 'Asia/Kolkata')::DATE),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-4.png'))::BIGINT,
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.research_reports WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('research')))::BIGINT, btrim('technical-research'), btrim('Technical Research'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('research')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('SSL Morning Update'), coalesce('Morning Report', ''),
+          coalesce(('2026-07-28')::DATE, (now() AT TIME ZONE 'Asia/Kolkata')::DATE),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-1.png'))::BIGINT,
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.research_reports WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Macro Trends Monthly Economic Report'), coalesce('Monthly Report', ''),
+          coalesce(('2026-07-26')::DATE, (now() AT TIME ZONE 'Asia/Kolkata')::DATE),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-2.png'))::BIGINT,
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.research_reports WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Thematic Report - Rockstars of 4QFY26 Result'), coalesce('Thematic Report', ''),
+          coalesce(('2026-07-17')::DATE, (now() AT TIME ZONE 'Asia/Kolkata')::DATE),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-3.png'))::BIGINT,
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.research_reports WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('SBI Securities Weekly Wrap'), coalesce('Weekly Report', ''),
+          coalesce(('2026-07-10')::DATE, (now() AT TIME ZONE 'Asia/Kolkata')::DATE),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/research/report-4.png'))::BIGINT,
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.research_reports WHERE tab_id = (v_tab)::BIGINT)));
 END
 $seed$;
 
 -- --------------------------------------------------------------------------
 -- your daily market digest — NEWS
 -- --------------------------------------------------------------------------
-DELETE FROM cms.news_items WHERE section_id = cms.section_id_for('home', 'news');
-SELECT cms.news_create(cms.section_id_for('home', 'news'), 'Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr',
-  'Jul 29, 2026 06:45 PM IST', NULL, TRUE, (SELECT id FROM cms.media_assets WHERE url = '/figma/news/lead.png'), 1);
-SELECT cms.news_create(cms.section_id_for('home', 'news'), 'RBI Announces Rs 20,000 Crore Government Securities Buyback on July 28',
-  'Jul 28 2026 06:45 PM IST', NULL, FALSE, (SELECT id FROM cms.media_assets WHERE url = '/figma/news/item-1.png'), 2);
-SELECT cms.news_create(cms.section_id_for('home', 'news'), 'INR vs USD Rate, July 24, 2026: Rupee Rises 22 Paise to 96.51 Against US Dollar in Early Trade',
-  'Jul 24, 2026 06:45 PM IST', NULL, FALSE, (SELECT id FROM cms.media_assets WHERE url = '/figma/news/item-2.png'), 3);
-SELECT cms.news_create(cms.section_id_for('home', 'news'), 'Nasdaq Slips 0.22% to 25,781.58 as Oil Surges Past $94 and Big Tech Earnings Loom; Dow Defies Weakness with 0.40% Gain',
-  'Jul 22, 2026 06:45 PM IST', NULL, FALSE, (SELECT id FROM cms.media_assets WHERE url = '/figma/news/item-3.png'), 4);
+DELETE FROM cms.news_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news'));
+UPDATE cms.news_items SET is_lead = FALSE WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT AND is_lead AND coalesce(TRUE, FALSE);
+INSERT INTO cms.news_items (section_id, title, published_label, href, is_lead, image_media_id, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT, btrim('Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr'), coalesce('Jul 29, 2026 06:45 PM IST', ''), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(TRUE, FALSE), ((SELECT id FROM cms.media_assets WHERE url = '/figma/news/lead.png'))::BIGINT,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.news_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT)));
+UPDATE cms.news_items SET is_lead = FALSE WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT AND is_lead AND coalesce(FALSE, FALSE);
+INSERT INTO cms.news_items (section_id, title, published_label, href, is_lead, image_media_id, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT, btrim('RBI Announces Rs 20,000 Crore Government Securities Buyback on July 28'), coalesce('Jul 28 2026 06:45 PM IST', ''), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(FALSE, FALSE), ((SELECT id FROM cms.media_assets WHERE url = '/figma/news/item-1.png'))::BIGINT,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.news_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT)));
+UPDATE cms.news_items SET is_lead = FALSE WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT AND is_lead AND coalesce(FALSE, FALSE);
+INSERT INTO cms.news_items (section_id, title, published_label, href, is_lead, image_media_id, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT, btrim('INR vs USD Rate, July 24, 2026: Rupee Rises 22 Paise to 96.51 Against US Dollar in Early Trade'), coalesce('Jul 24, 2026 06:45 PM IST', ''), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(FALSE, FALSE), ((SELECT id FROM cms.media_assets WHERE url = '/figma/news/item-2.png'))::BIGINT,
+        coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.news_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT)));
+UPDATE cms.news_items SET is_lead = FALSE WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT AND is_lead AND coalesce(FALSE, FALSE);
+INSERT INTO cms.news_items (section_id, title, published_label, href, is_lead, image_media_id, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT, btrim('Nasdaq Slips 0.22% to 25,781.58 as Oil Surges Past $94 and Big Tech Earnings Loom; Dow Defies Weakness with 0.40% Gain'), coalesce('Jul 22, 2026 06:45 PM IST', ''), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(FALSE, FALSE), ((SELECT id FROM cms.media_assets WHERE url = '/figma/news/item-3.png'))::BIGINT,
+        coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.news_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('news')))::BIGINT)));
 
 -- --------------------------------------------------------------------------
 -- learn before you invest — LEARN_TABS, LESSONS
 -- --------------------------------------------------------------------------
 -- Thumbnails cycle through four files today (`lesson-${(i % 4) + 1}.png`).
-DELETE FROM cms.section_tabs WHERE section_id = cms.section_id_for('home', 'learn');
+DELETE FROM cms.section_tabs WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('learn'));
 DO $seed$
 DECLARE v_tab BIGINT;
 BEGIN
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'learn'), 'first-time-investors', 'First time investors', NULL, NULL, 1)).id;
-  PERFORM cms.lesson_create(v_tab, 'Why our brain sees patterns that don''t exist', '12:45',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'), 1);
-  PERFORM cms.lesson_create(v_tab, 'Why stories influence investors more than numbers', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'), 2);
-  PERFORM cms.lesson_create(v_tab, 'You thought you had figured the market out.', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-3.png'), 3);
-  PERFORM cms.lesson_create(v_tab, 'Free advice is the most expensive advice', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-4.png'), 4);
-  PERFORM cms.lesson_create(v_tab, 'Why our brain sees patterns that don''t exist', '12:45',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'), 5);
-  PERFORM cms.lesson_create(v_tab, 'Why stories influence investors more than numbers', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'), 6);
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'learn'), 'active-traders', 'Active Traders', NULL, NULL, 2)).id;
-  PERFORM cms.lesson_create(v_tab, 'Why our brain sees patterns that don''t exist', '12:45',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'), 1);
-  PERFORM cms.lesson_create(v_tab, 'Why stories influence investors more than numbers', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'), 2);
-  PERFORM cms.lesson_create(v_tab, 'You thought you had figured the market out.', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-3.png'), 3);
-  PERFORM cms.lesson_create(v_tab, 'Free advice is the most expensive advice', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-4.png'), 4);
-  PERFORM cms.lesson_create(v_tab, 'Why our brain sees patterns that don''t exist', '12:45',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'), 5);
-  PERFORM cms.lesson_create(v_tab, 'Why stories influence investors more than numbers', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'), 6);
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'learn'), 'global-investors', 'Global Investors', NULL, NULL, 3)).id;
-  PERFORM cms.lesson_create(v_tab, 'Why our brain sees patterns that don''t exist', '12:45',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'), 1);
-  PERFORM cms.lesson_create(v_tab, 'Why stories influence investors more than numbers', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'), 2);
-  PERFORM cms.lesson_create(v_tab, 'You thought you had figured the market out.', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-3.png'), 3);
-  PERFORM cms.lesson_create(v_tab, 'Free advice is the most expensive advice', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-4.png'), 4);
-  PERFORM cms.lesson_create(v_tab, 'Why our brain sees patterns that don''t exist', '12:45',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'), 5);
-  PERFORM cms.lesson_create(v_tab, 'Why stories influence investors more than numbers', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'), 6);
-  v_tab := (cms.tab_create(cms.section_id_for('home', 'learn'), 'women-investors', 'Women Investors', NULL, NULL, 4)).id;
-  PERFORM cms.lesson_create(v_tab, 'Why our brain sees patterns that don''t exist', '12:45',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'), 1);
-  PERFORM cms.lesson_create(v_tab, 'Why stories influence investors more than numbers', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'), 2);
-  PERFORM cms.lesson_create(v_tab, 'You thought you had figured the market out.', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-3.png'), 3);
-  PERFORM cms.lesson_create(v_tab, 'Free advice is the most expensive advice', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-4.png'), 4);
-  PERFORM cms.lesson_create(v_tab, 'Why our brain sees patterns that don''t exist', '12:45',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'), 5);
-  PERFORM cms.lesson_create(v_tab, 'Why stories influence investors more than numbers', '12:28',
-    '2025-07-02', NULL, (SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'), 6);
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('learn')))::BIGINT, btrim('first-time-investors'), btrim('First time investors'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(1,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('learn')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim(('Why our brain sees patterns that don''t exist')::TEXT), coalesce('12:45', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'))::BIGINT,
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Why stories influence investors more than numbers'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'))::BIGINT,
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('You thought you had figured the market out.'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-3.png'))::BIGINT,
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Free advice is the most expensive advice'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-4.png'))::BIGINT,
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim(('Why our brain sees patterns that don''t exist')::TEXT), coalesce('12:45', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'))::BIGINT,
+          coalesce(5,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Why stories influence investors more than numbers'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'))::BIGINT,
+          coalesce(6,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('learn')))::BIGINT, btrim('active-traders'), btrim('Active Traders'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(2,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('learn')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim(('Why our brain sees patterns that don''t exist')::TEXT), coalesce('12:45', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'))::BIGINT,
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Why stories influence investors more than numbers'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'))::BIGINT,
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('You thought you had figured the market out.'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-3.png'))::BIGINT,
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Free advice is the most expensive advice'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-4.png'))::BIGINT,
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim(('Why our brain sees patterns that don''t exist')::TEXT), coalesce('12:45', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'))::BIGINT,
+          coalesce(5,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Why stories influence investors more than numbers'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'))::BIGINT,
+          coalesce(6,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('learn')))::BIGINT, btrim('global-investors'), btrim('Global Investors'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(3,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('learn')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim(('Why our brain sees patterns that don''t exist')::TEXT), coalesce('12:45', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'))::BIGINT,
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Why stories influence investors more than numbers'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'))::BIGINT,
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('You thought you had figured the market out.'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-3.png'))::BIGINT,
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Free advice is the most expensive advice'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-4.png'))::BIGINT,
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim(('Why our brain sees patterns that don''t exist')::TEXT), coalesce('12:45', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'))::BIGINT,
+          coalesce(5,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Why stories influence investors more than numbers'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'))::BIGINT,
+          coalesce(6,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('learn')))::BIGINT, btrim('women-investors'), btrim('Women Investors'),
+    (NULL)::INTEGER, nullif(btrim(coalesce((NULL)::TEXT, '')), ''),
+    
+    
+    coalesce(4,
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.section_tabs WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('learn')))::BIGINT))
+  ) RETURNING id INTO v_tab;
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim(('Why our brain sees patterns that don''t exist')::TEXT), coalesce('12:45', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'))::BIGINT,
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Why stories influence investors more than numbers'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'))::BIGINT,
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('You thought you had figured the market out.'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-3.png'))::BIGINT,
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Free advice is the most expensive advice'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-4.png'))::BIGINT,
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim(('Why our brain sees patterns that don''t exist')::TEXT), coalesce('12:45', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-1.png'))::BIGINT,
+          coalesce(5,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
+  INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, btrim('Why stories influence investors more than numbers'), coalesce('12:28', ''), ('2025-07-02')::DATE,
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/learn/lesson-2.png'))::BIGINT,
+          coalesce(6,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.lessons WHERE tab_id = (v_tab)::BIGINT)));
 END
 $seed$;
 
@@ -8623,59 +6122,143 @@ $seed$;
 -- testimonials — TESTIMONIALS
 -- --------------------------------------------------------------------------
 -- No avatar column: the card renders quote and author only (design §9).
-DELETE FROM cms.testimonials WHERE section_id = cms.section_id_for('home', 'testimonials');
-SELECT cms.testimonial_create(cms.section_id_for('home', 'testimonials'), 'I would like to thank the SBI Securities team for the awesome trading platform and easy-to-read reports. Their regular research inputs help in making diligent and timely calls for my investments. Well done😊',
-  'Vishal', 1);
-SELECT cms.testimonial_create(cms.section_id_for('home', 'testimonials'), 'The research calls have been consistently useful and the app is quick even on a busy market day. Order execution has never let me down.',
-  'Anita', 2);
-SELECT cms.testimonial_create(cms.section_id_for('home', 'testimonials'), 'Opening the demat account took minutes and the support team walked me through my first trade patiently. Exactly what a first-time investor needs.',
-  'Rahul', 3);
-SELECT cms.testimonial_create(cms.section_id_for('home', 'testimonials'), 'Brokerage is transparent and the margin facility is genuinely useful. Being backed by SBI gives me the confidence to invest more.',
-  'Meera', 4);
+DELETE FROM cms.testimonials WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('testimonials'));
+INSERT INTO cms.testimonials (section_id, quote, author, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('testimonials')))::BIGINT, btrim('I would like to thank the SBI Securities team for the awesome trading platform and easy-to-read reports. Their regular research inputs help in making diligent and timely calls for my investments. Well done😊'), coalesce('Vishal', ''),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.testimonials WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('testimonials')))::BIGINT)));
+INSERT INTO cms.testimonials (section_id, quote, author, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('testimonials')))::BIGINT, btrim('The research calls have been consistently useful and the app is quick even on a busy market day. Order execution has never let me down.'), coalesce('Anita', ''),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.testimonials WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('testimonials')))::BIGINT)));
+INSERT INTO cms.testimonials (section_id, quote, author, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('testimonials')))::BIGINT, btrim('Opening the demat account took minutes and the support team walked me through my first trade patiently. Exactly what a first-time investor needs.'), coalesce('Rahul', ''),
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.testimonials WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('testimonials')))::BIGINT)));
+INSERT INTO cms.testimonials (section_id, quote, author, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('testimonials')))::BIGINT, btrim('Brokerage is transparent and the margin facility is genuinely useful. Being backed by SBI gives me the confidence to invest more.'), coalesce('Meera', ''),
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.testimonials WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('testimonials')))::BIGINT)));
 
 -- --------------------------------------------------------------------------
 -- pricing — PLANS
 -- --------------------------------------------------------------------------
-DELETE FROM cms.pricing_plans WHERE section_id = cms.section_id_for('home', 'pricing');
+DELETE FROM cms.pricing_plans WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('pricing'));
 DO $seed$
 DECLARE v_plan BIGINT;
 BEGIN
-  v_plan := (cms.plan_create(cms.section_id_for('home', 'pricing'), 'SUVIDHA', '₹0',
-    '', 'suvidha', '', NULL,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/pricing/suvidha.png'), 1)).id;
-  PERFORM cms.plan_feature_create(v_plan, 'Free Account Opening', 1);
-  PERFORM cms.plan_feature_create(v_plan, '0.50% Delivery of the Order Value', 2);
-  PERFORM cms.plan_feature_create(v_plan, '0.50% E-margin', 3);
-  PERFORM cms.plan_feature_create(v_plan, '₹20 per order on Intraday', 4);
-  v_plan := (cms.plan_create(cms.section_id_for('home', 'pricing'), 'PRO ZERO', '₹99',
-    '+ GST', 'prozero', '', NULL,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/pricing/prozero.png'), 2)).id;
-  PERFORM cms.plan_feature_create(v_plan, 'Free Intraday Brokerage', 1);
-  PERFORM cms.plan_feature_create(v_plan, '0.20% Delivery of the Order Value', 2);
-  PERFORM cms.plan_feature_create(v_plan, '0.40% E-margin', 3);
-  PERFORM cms.plan_feature_create(v_plan, '₹20 per order on Intraday', 4);
-  v_plan := (cms.plan_create(cms.section_id_for('home', 'pricing'), 'Women Plan', '₹0',
-    '', 'women', '', NULL,
-    (SELECT id FROM cms.media_assets WHERE url = '/figma/pricing/women.png'), 3)).id;
-  PERFORM cms.plan_feature_create(v_plan, 'Free AOC, Exclusive plan for women', 1);
-  PERFORM cms.plan_feature_create(v_plan, '0.20% Delivery of the Order Value', 2);
-  PERFORM cms.plan_feature_create(v_plan, '0.50% E-margin', 3);
-  PERFORM cms.plan_feature_create(v_plan, 'FREE ETF', 4);
+  INSERT INTO cms.pricing_plans (section_id, name, price, price_note, accent, cta_label, cta_href, icon_media_id, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('pricing')))::BIGINT, btrim('SUVIDHA'), coalesce('₹0', ''), coalesce('', ''),
+          coalesce(nullif(btrim('suvidha'), ''), 'suvidha'), coalesce('', ''),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/pricing/suvidha.png'))::BIGINT,
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plans WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('pricing')))::BIGINT))) RETURNING id INTO v_plan;
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('Free Account Opening'),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('0.50% Delivery of the Order Value'),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('0.50% E-margin'),
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('₹20 per order on Intraday'),
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plans (section_id, name, price, price_note, accent, cta_label, cta_href, icon_media_id, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('pricing')))::BIGINT, btrim('PRO ZERO'), coalesce('₹99', ''), coalesce('+ GST', ''),
+          coalesce(nullif(btrim('prozero'), ''), 'suvidha'), coalesce('', ''),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/pricing/prozero.png'))::BIGINT,
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plans WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('pricing')))::BIGINT))) RETURNING id INTO v_plan;
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('Free Intraday Brokerage'),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('0.20% Delivery of the Order Value'),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('0.40% E-margin'),
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('₹20 per order on Intraday'),
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plans (section_id, name, price, price_note, accent, cta_label, cta_href, icon_media_id, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('pricing')))::BIGINT, btrim('Women Plan'), coalesce('₹0', ''), coalesce('', ''),
+          coalesce(nullif(btrim('women'), ''), 'suvidha'), coalesce('', ''),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT id FROM cms.media_assets WHERE url = '/figma/pricing/women.png'))::BIGINT,
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plans WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('pricing')))::BIGINT))) RETURNING id INTO v_plan;
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('Free AOC, Exclusive plan for women'),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('0.20% Delivery of the Order Value'),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('0.50% E-margin'),
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
+  INSERT INTO cms.pricing_plan_features (plan_id, text, display_order)
+  VALUES ((v_plan)::BIGINT, btrim('FREE ETF'),
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.pricing_plan_features WHERE plan_id = (v_plan)::BIGINT)));
 END
 $seed$;
 
 -- --------------------------------------------------------------------------
 -- FAQ — FAQS
 -- --------------------------------------------------------------------------
-DELETE FROM cms.faq_items WHERE section_id = cms.section_id_for('home', 'faq');
-SELECT cms.faq_create(cms.section_id_for('home', 'faq'), 'Why should I choose SBI Securities over other trading platforms?',
-  'Beyond the trust of the SBI name, the platform is built for a seamless trading experience a user-friendly app, real-time watchlists, fast order execution, margin and brokerage transparency, and dedicated research and advisory support. It combines the reliability of a legacy institution with the convenience of a modern digital trading platform.', 1);
-SELECT cms.faq_create(cms.section_id_for('home', 'faq'), 'Is my money and data safe with SBI Securities?',
-  'Your funds stay in your own bank account and your securities in your own demat account. The platform is SEBI regulated and every session runs over bank-grade encryption.', 2);
-SELECT cms.faq_create(cms.section_id_for('home', 'faq'), 'What can I invest in through SBI Securities?',
-  'Equity, IPOs, derivatives, ETFs, mutual funds, equity SIPs, corporate FDs, 54EC bonds and NPS — all from a single demat account.', 3);
-SELECT cms.faq_create(cms.section_id_for('home', 'faq'), 'Does SBI Securities offer flexible brokerage plans?',
-  'Yes. Choose SUVIDHA for zero account opening, PRO ZERO for free intraday brokerage at ₹99 + GST, or the Women Plan for a free account with exclusive pricing.', 4);
+DELETE FROM cms.faq_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('faq'));
+INSERT INTO cms.faq_items (section_id, question, answer, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('faq')))::BIGINT, btrim('Why should I choose SBI Securities over other trading platforms?'), coalesce('Beyond the trust of the SBI name, the platform is built for a seamless trading experience a user-friendly app, real-time watchlists, fast order execution, margin and brokerage transparency, and dedicated research and advisory support. It combines the reliability of a legacy institution with the convenience of a modern digital trading platform.', ''),
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.faq_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('faq')))::BIGINT)));
+INSERT INTO cms.faq_items (section_id, question, answer, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('faq')))::BIGINT, btrim('Is my money and data safe with SBI Securities?'), coalesce('Your funds stay in your own bank account and your securities in your own demat account. The platform is SEBI regulated and every session runs over bank-grade encryption.', ''),
+          coalesce(2,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.faq_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('faq')))::BIGINT)));
+INSERT INTO cms.faq_items (section_id, question, answer, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('faq')))::BIGINT, btrim('What can I invest in through SBI Securities?'), coalesce('Equity, IPOs, derivatives, ETFs, mutual funds, equity SIPs, corporate FDs, 54EC bonds and NPS — all from a single demat account.', ''),
+          coalesce(3,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.faq_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('faq')))::BIGINT)));
+INSERT INTO cms.faq_items (section_id, question, answer, display_order)
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('faq')))::BIGINT, btrim('Does SBI Securities offer flexible brokerage plans?'), coalesce('Yes. Choose SUVIDHA for zero account opening, PRO ZERO for free intraday brokerage at ₹99 + GST, or the Women Plan for a free account with exclusive pricing.', ''),
+          coalesce(4,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.faq_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('faq')))::BIGINT)));
 
 -- --------------------------------------------------------------------------
 -- app download promo — FOOTER_CTA
@@ -8683,85 +6266,285 @@ SELECT cms.faq_create(cms.section_id_for('home', 'faq'), 'Does SBI Securities of
 -- The banner IS the card's content, and both window bounds are null, so the
 -- fold renders exactly what it renders today while scheduling a replacement
 -- becomes possible without a code change (design §8.3).
-DELETE FROM cms.promo_banners WHERE section_id = cms.section_id_for('home', 'app-promo');
-SELECT cms.banner_create(cms.section_id_for('home', 'app-promo'), 'Stop Scrolling, Start investing!',
-  'Watch your money grow. Download the app now and start taking control of your money today.', 'Download Now', '/download-app',
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/footer/phone.png'), NULL, NULL, NULL, 1);
+DELETE FROM cms.promo_banners WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('app-promo'));
+INSERT INTO cms.promo_banners (
+    section_id, title, description, cta_label, cta_href,
+    image_media_id, image_mobile_media_id, starts_at, ends_at, display_order
+  )
+  VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('app-promo')))::BIGINT, btrim('Stop Scrolling, Start investing!'), coalesce('Watch your money grow. Download the app now and start taking control of your money today.', ''),
+          coalesce('Download Now', ''), nullif(btrim(coalesce('/download-app', '')), ''),
+          ((SELECT id FROM cms.media_assets WHERE url = '/figma/footer/phone.png'))::BIGINT, (NULL)::BIGINT, (NULL)::TIMESTAMPTZ, (NULL)::TIMESTAMPTZ,
+          coalesce(1,
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.promo_banners WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('app-promo')))::BIGINT)));
 
 -- --------------------------------------------------------------------------
 -- sticky nudge — STICKY_NUDGE
 -- --------------------------------------------------------------------------
-SELECT cms.sticky_nudge_update('home', 'Smart investing starts here',
-  'Enter your mobile number', 'Enter your full name',
-  'Get Started', NULL, 'sticky-nudge');
+INSERT INTO cms.sticky_nudge (section_id, title, mobile_placeholder, name_placeholder, cta_label, cta_href)
+  VALUES ((SELECT (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim('sticky-nudge'))), coalesce('Smart investing starts here', ''), coalesce('Enter your mobile number', ''),
+          coalesce('Enter your full name', ''), coalesce('Get Started', ''),
+          nullif(btrim(coalesce((NULL)::TEXT, '')), ''))
+  ON CONFLICT (section_id) DO UPDATE SET
+    title              = EXCLUDED.title,
+    mobile_placeholder = EXCLUDED.mobile_placeholder,
+    name_placeholder   = EXCLUDED.name_placeholder,
+    cta_label          = EXCLUDED.cta_label,
+    cta_href           = EXCLUDED.cta_href;
 
 -- --------------------------------------------------------------------------
 -- footer legal, stock index, keyword chips — FOOTER_LEGAL, STOCK_*
 -- --------------------------------------------------------------------------
 DELETE FROM cms.legal_content;
-SELECT cms.legal_create('registration-1', 'Registration line 1', 'AMFI Registered Mutual Fund Distributor', 1);
-SELECT cms.legal_create('registration-2', 'Registration line 2', 'CIN: U65999MH2005PLC155485', 2);
-SELECT cms.legal_create('trading', 'Trading disclosure', 'Equities: Trading through SBICAP Securities Limited I Website: www.sbisecurities.in SEBI Registration No.: Stock Broker: INZ000200032 | DP Registration No.: IN-DP-314-2017 | Research Analyst : INH000000602 | IRDAI Corporate Agency Reg. No. CA0103; AMFI Reg. No. ARN-0011 (Date of initial registration: 19th August 2005 and valid upto 18th February 2027); PFRDA Reg. No. POP26092018. In case of any grievances please write to complaints@sbicapsec.com DP related grievance can be sent to :dp.grievance@sbicapsec.com | NPS related grievance can be sent to : Npsgrievance@sbicapsec.com | Compliance officer - Mr.Srijith Menon , email -compliance@sbicapsec.com; Tel No.- 022 - 69316510', 3);
-SELECT cms.legal_create('authorization', 'IRDAI authorisation', 'SBICAP Securities Limited is authorized by the Insurance Regulatory and Development Authority of India to act as a Corporate Agent from 01- April- 2025 to 31-March 2028 for procuring or soliciting insurance business of Life, General and Health under license number CA0103, Category: Composite. SBICAP Securities Ltd. does not underwrite the risk or act as an insurer. The advertisement contains only an indication of the cover offered. For more details on risk factors, terms, conditions and exclusions, please read the sales brochure carefully before concluding a sale. SBI Logo displayed belongs to State Bank of India and used by SBICAP Securities Limited under license. Personal information as submitted by you will be shared with SBICAP and insurer in order to complete your application. By continuing, you provide your consent for the above and authorize SBICAP Securities representatives to contact you through call, SMS, WhatsApp or E-mail for providing assistance towards the application process.', 4);
-SELECT cms.legal_create('warning', 'Fraud warning', 'BEWARE OF SPURIOUS PHONE CALLS AND FICTITIOUS /FRAUDULENT OFFERSIRDAI is not involved in activities like selling insurance policies, announcing bonus or investment of premiums. Public receiving such phone calls are requested to lodge a police complaint. To read more, please click here - IRDAI Public Notice', 5);
-SELECT cms.legal_create('copyright', 'Copyright', 'Copyright © 2024. All rights Reserved. SBICAP Securities Limited.Site is best viewed in edge browser, Firefox 38+, Chrome 50+ at 1366x768 pixel resolution. Windows 10 and above', 6);
+INSERT INTO cms.legal_content (content_key, name, body, display_order)
+  VALUES (btrim('registration-1'), btrim('Registration line 1'), coalesce('AMFI Registered Mutual Fund Distributor', ''),
+          coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.legal_content)))
+  ON CONFLICT (content_key) DO UPDATE
+     SET name = EXCLUDED.name, body = EXCLUDED.body, display_order = EXCLUDED.display_order;
+INSERT INTO cms.legal_content (content_key, name, body, display_order)
+  VALUES (btrim('registration-2'), btrim('Registration line 2'), coalesce('CIN: U65999MH2005PLC155485', ''),
+          coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.legal_content)))
+  ON CONFLICT (content_key) DO UPDATE
+     SET name = EXCLUDED.name, body = EXCLUDED.body, display_order = EXCLUDED.display_order;
+INSERT INTO cms.legal_content (content_key, name, body, display_order)
+  VALUES (btrim('trading'), btrim('Trading disclosure'), coalesce('Equities: Trading through SBICAP Securities Limited I Website: www.sbisecurities.in SEBI Registration No.: Stock Broker: INZ000200032 | DP Registration No.: IN-DP-314-2017 | Research Analyst : INH000000602 | IRDAI Corporate Agency Reg. No. CA0103; AMFI Reg. No. ARN-0011 (Date of initial registration: 19th August 2005 and valid upto 18th February 2027); PFRDA Reg. No. POP26092018. In case of any grievances please write to complaints@sbicapsec.com DP related grievance can be sent to :dp.grievance@sbicapsec.com | NPS related grievance can be sent to : Npsgrievance@sbicapsec.com | Compliance officer - Mr.Srijith Menon , email -compliance@sbicapsec.com; Tel No.- 022 - 69316510', ''),
+          coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.legal_content)))
+  ON CONFLICT (content_key) DO UPDATE
+     SET name = EXCLUDED.name, body = EXCLUDED.body, display_order = EXCLUDED.display_order;
+INSERT INTO cms.legal_content (content_key, name, body, display_order)
+  VALUES (btrim('authorization'), btrim('IRDAI authorisation'), coalesce('SBICAP Securities Limited is authorized by the Insurance Regulatory and Development Authority of India to act as a Corporate Agent from 01- April- 2025 to 31-March 2028 for procuring or soliciting insurance business of Life, General and Health under license number CA0103, Category: Composite. SBICAP Securities Ltd. does not underwrite the risk or act as an insurer. The advertisement contains only an indication of the cover offered. For more details on risk factors, terms, conditions and exclusions, please read the sales brochure carefully before concluding a sale. SBI Logo displayed belongs to State Bank of India and used by SBICAP Securities Limited under license. Personal information as submitted by you will be shared with SBICAP and insurer in order to complete your application. By continuing, you provide your consent for the above and authorize SBICAP Securities representatives to contact you through call, SMS, WhatsApp or E-mail for providing assistance towards the application process.', ''),
+          coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.legal_content)))
+  ON CONFLICT (content_key) DO UPDATE
+     SET name = EXCLUDED.name, body = EXCLUDED.body, display_order = EXCLUDED.display_order;
+INSERT INTO cms.legal_content (content_key, name, body, display_order)
+  VALUES (btrim('warning'), btrim('Fraud warning'), coalesce('BEWARE OF SPURIOUS PHONE CALLS AND FICTITIOUS /FRAUDULENT OFFERSIRDAI is not involved in activities like selling insurance policies, announcing bonus or investment of premiums. Public receiving such phone calls are requested to lodge a police complaint. To read more, please click here - IRDAI Public Notice', ''),
+          coalesce(5, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.legal_content)))
+  ON CONFLICT (content_key) DO UPDATE
+     SET name = EXCLUDED.name, body = EXCLUDED.body, display_order = EXCLUDED.display_order;
+INSERT INTO cms.legal_content (content_key, name, body, display_order)
+  VALUES (btrim('copyright'), btrim('Copyright'), coalesce('Copyright © 2024. All rights Reserved. SBICAP Securities Limited.Site is best viewed in edge browser, Firefox 38+, Chrome 50+ at 1366x768 pixel resolution. Windows 10 and above', ''),
+          coalesce(6, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.legal_content)))
+  ON CONFLICT (content_key) DO UPDATE
+     SET name = EXCLUDED.name, body = EXCLUDED.body, display_order = EXCLUDED.display_order;
 
 DELETE FROM cms.stock_index_letters;
-SELECT cms.stock_letter_create('A', '/stocks/a', 1);
-SELECT cms.stock_letter_create('B', '/stocks/b', 2);
-SELECT cms.stock_letter_create('C', '/stocks/c', 3);
-SELECT cms.stock_letter_create('D', '/stocks/d', 4);
-SELECT cms.stock_letter_create('E', '/stocks/e', 5);
-SELECT cms.stock_letter_create('F', '/stocks/f', 6);
-SELECT cms.stock_letter_create('G', '/stocks/g', 7);
-SELECT cms.stock_letter_create('H', '/stocks/h', 8);
-SELECT cms.stock_letter_create('I', '/stocks/i', 9);
-SELECT cms.stock_letter_create('J', '/stocks/j', 10);
-SELECT cms.stock_letter_create('K', '/stocks/k', 11);
-SELECT cms.stock_letter_create('L', '/stocks/l', 12);
-SELECT cms.stock_letter_create('M', '/stocks/m', 13);
-SELECT cms.stock_letter_create('N', '/stocks/n', 14);
-SELECT cms.stock_letter_create('O', '/stocks/o', 15);
-SELECT cms.stock_letter_create('P', '/stocks/p', 16);
-SELECT cms.stock_letter_create('Q', '/stocks/q', 17);
-SELECT cms.stock_letter_create('R', '/stocks/r', 18);
-SELECT cms.stock_letter_create('S', '/stocks/s', 19);
-SELECT cms.stock_letter_create('T', '/stocks/t', 20);
-SELECT cms.stock_letter_create('U', '/stocks/u', 21);
-SELECT cms.stock_letter_create('V', '/stocks/v', 22);
-SELECT cms.stock_letter_create('W', '/stocks/w', 23);
-SELECT cms.stock_letter_create('X', '/stocks/x', 24);
-SELECT cms.stock_letter_create('Y', '/stocks/y', 25);
-SELECT cms.stock_letter_create('Z', '/stocks/z', 26);
-SELECT cms.stock_letter_create('0-9', '/stocks/0-9', 27);
-SELECT cms.stock_letter_create('All', '/stocks/all', 28);
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('A'), coalesce('/stocks/a', ''),
+          coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('B'), coalesce('/stocks/b', ''),
+          coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('C'), coalesce('/stocks/c', ''),
+          coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('D'), coalesce('/stocks/d', ''),
+          coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('E'), coalesce('/stocks/e', ''),
+          coalesce(5, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('F'), coalesce('/stocks/f', ''),
+          coalesce(6, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('G'), coalesce('/stocks/g', ''),
+          coalesce(7, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('H'), coalesce('/stocks/h', ''),
+          coalesce(8, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('I'), coalesce('/stocks/i', ''),
+          coalesce(9, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('J'), coalesce('/stocks/j', ''),
+          coalesce(10, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('K'), coalesce('/stocks/k', ''),
+          coalesce(11, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('L'), coalesce('/stocks/l', ''),
+          coalesce(12, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('M'), coalesce('/stocks/m', ''),
+          coalesce(13, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('N'), coalesce('/stocks/n', ''),
+          coalesce(14, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('O'), coalesce('/stocks/o', ''),
+          coalesce(15, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('P'), coalesce('/stocks/p', ''),
+          coalesce(16, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('Q'), coalesce('/stocks/q', ''),
+          coalesce(17, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('R'), coalesce('/stocks/r', ''),
+          coalesce(18, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('S'), coalesce('/stocks/s', ''),
+          coalesce(19, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('T'), coalesce('/stocks/t', ''),
+          coalesce(20, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('U'), coalesce('/stocks/u', ''),
+          coalesce(21, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('V'), coalesce('/stocks/v', ''),
+          coalesce(22, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('W'), coalesce('/stocks/w', ''),
+          coalesce(23, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('X'), coalesce('/stocks/x', ''),
+          coalesce(24, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('Y'), coalesce('/stocks/y', ''),
+          coalesce(25, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('Z'), coalesce('/stocks/z', ''),
+          coalesce(26, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('0-9'), coalesce('/stocks/0-9', ''),
+          coalesce(27, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
+INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (btrim('All'), coalesce('/stocks/all', ''),
+          coalesce(28, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_index_letters)))
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;
 
 DELETE FROM cms.stock_links;
-SELECT cms.stock_link_create('Nifty 50 Stocks Overview', '/stocks', 1);
-SELECT cms.stock_link_create('Essential Resources for Nifty 50', '/stocks', 2);
-SELECT cms.stock_link_create('Nifty Stocks Sorted by Sector', '/stocks', 3);
-SELECT cms.stock_link_create('Nifty Stocks Organized by Value', '/stocks', 4);
-SELECT cms.stock_link_create('Price-Based Nifty Stock List', '/stocks', 5);
-SELECT cms.stock_link_create('Top Trending Nifty Stocks', '/stocks', 6);
-SELECT cms.stock_link_create('Nifty Stocks Categorized by Cap', '/stocks', 7);
-SELECT cms.stock_link_create('Nifty Stocks Ordered by Volume', '/stocks', 8);
-SELECT cms.stock_link_create('Nifty Stocks Arranged by Returns', '/stocks', 9);
-SELECT cms.stock_link_create('Nifty Stocks Listed by Performance', '/stocks', 10);
-SELECT cms.stock_link_create('Current Trending Nifty Stocks', '/stocks', 11);
-SELECT cms.stock_link_create('Nifty Stocks Grouped by Industry', '/stocks', 12);
-SELECT cms.stock_link_create('Nifty Stocks Classified by Yield', '/stocks', 13);
-SELECT cms.stock_link_create('Nifty Stocks Sorted by Market Cap', '/stocks', 14);
-SELECT cms.stock_link_create('Nifty Stocks Listed by Price Move', '/stocks', 15);
-SELECT cms.stock_link_create('Trending Nifty Stocks', '/stocks', 16);
-SELECT cms.stock_link_create('Nifty Stocks Categorized by Theme', '/stocks', 17);
-SELECT cms.stock_link_create('Nifty Stocks Arranged by Weight', '/stocks', 18);
-SELECT cms.stock_link_create('Nifty Stocks Sorted by Turnover', '/stocks', 19);
-SELECT cms.stock_link_create('Nifty Stocks Organized by Index', '/stocks', 20);
-SELECT cms.stock_link_create('Trending Nifty Stocks', '/stocks', 21);
-SELECT cms.stock_link_create('Nifty Stocks Grouped by Segment', '/stocks', 22);
-SELECT cms.stock_link_create('Nifty Stocks Classified by Beta', '/stocks', 23);
-SELECT cms.stock_link_create('Nifty Stocks Sorted by Delivery', '/stocks', 24);
-SELECT cms.stock_link_create('Nifty Stocks Listed by PE Ratio', '/stocks', 25);
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty 50 Stocks Overview'), coalesce('/stocks', ''),
+          coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Essential Resources for Nifty 50'), coalesce('/stocks', ''),
+          coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Sorted by Sector'), coalesce('/stocks', ''),
+          coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Organized by Value'), coalesce('/stocks', ''),
+          coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Price-Based Nifty Stock List'), coalesce('/stocks', ''),
+          coalesce(5, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Top Trending Nifty Stocks'), coalesce('/stocks', ''),
+          coalesce(6, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Categorized by Cap'), coalesce('/stocks', ''),
+          coalesce(7, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Ordered by Volume'), coalesce('/stocks', ''),
+          coalesce(8, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Arranged by Returns'), coalesce('/stocks', ''),
+          coalesce(9, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Listed by Performance'), coalesce('/stocks', ''),
+          coalesce(10, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Current Trending Nifty Stocks'), coalesce('/stocks', ''),
+          coalesce(11, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Grouped by Industry'), coalesce('/stocks', ''),
+          coalesce(12, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Classified by Yield'), coalesce('/stocks', ''),
+          coalesce(13, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Sorted by Market Cap'), coalesce('/stocks', ''),
+          coalesce(14, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Listed by Price Move'), coalesce('/stocks', ''),
+          coalesce(15, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Trending Nifty Stocks'), coalesce('/stocks', ''),
+          coalesce(16, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Categorized by Theme'), coalesce('/stocks', ''),
+          coalesce(17, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Arranged by Weight'), coalesce('/stocks', ''),
+          coalesce(18, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Sorted by Turnover'), coalesce('/stocks', ''),
+          coalesce(19, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Organized by Index'), coalesce('/stocks', ''),
+          coalesce(20, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Trending Nifty Stocks'), coalesce('/stocks', ''),
+          coalesce(21, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Grouped by Segment'), coalesce('/stocks', ''),
+          coalesce(22, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Classified by Beta'), coalesce('/stocks', ''),
+          coalesce(23, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Sorted by Delivery'), coalesce('/stocks', ''),
+          coalesce(24, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
+INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (btrim('Nifty Stocks Listed by PE Ratio'), coalesce('/stocks', ''),
+          coalesce(25, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.stock_links)));
 
 
 -- ==========================================================================
@@ -8780,43 +6563,481 @@ SELECT cms.stock_link_create('Nifty Stocks Listed by PE Ratio', '/stocks', 25);
 SET search_path = cms, public;
 
 
--- Media ids are not known until the assets are registered, so content below
--- names an image as "@media:<url>" and this resolves it. Dropped on commit.
-CREATE OR REPLACE FUNCTION pg_temp.seed_media(p JSONB) RETURNS JSONB
-LANGUAGE sql AS $$
-  SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(
-           e.key,
-           CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string'
-                THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8)))
-                ELSE e.value END), '{}'::jsonb))
-    FROM jsonb_each(p) AS e;
-$$;
-
-SELECT cms.media_create('/figma/about/hero/mockup.png', 'mockup.png', 'image/png', '', 'mockup.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/stocks.svg', 'stocks.svg', 'image/svg+xml', '', 'stocks.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/futures.svg', 'futures.svg', 'image/svg+xml', '', 'futures.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/mutual-funds.svg', 'mutual-funds.svg', 'image/svg+xml', '', 'mutual-funds.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/option-arena.svg', 'option-arena.svg', 'image/svg+xml', '', 'option-arena.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/etf.svg', 'etf.svg', 'image/svg+xml', '', 'etf.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/ideas.svg', 'ideas.svg', 'image/svg+xml', '', 'ideas.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/home-loan.svg', 'home-loan.svg', 'image/svg+xml', '', 'home-loan.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/car-loan.svg', 'car-loan.svg', 'image/svg+xml', '', 'car-loan.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/hero/sbi-cards.svg', 'sbi-cards.svg', 'image/svg+xml', '', 'sbi-cards.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/values/service.svg', 'service.svg', 'image/svg+xml', '', 'service.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/values/transparency.svg', 'transparency.svg', 'image/svg+xml', '', 'transparency.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/values/ethics.svg', 'ethics.svg', 'image/svg+xml', '', 'ethics.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/values/politeness.svg', 'politeness.svg', 'image/svg+xml', '', 'politeness.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/values/sustainability.svg', 'sustainability.svg', 'image/svg+xml', '', 'sustainability.svg', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/awards/technology-excellence.png', 'technology-excellence.png', 'image/png', '', 'technology-excellence.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/awards/cdsl.png', 'cdsl.png', 'image/png', '', 'cdsl.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/awards/nsdl.png', 'nsdl.png', 'image/png', '', 'nsdl.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/awards/bse.png', 'bse.png', 'image/png', '', 'bse.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/csr/matruchhaya.png', 'matruchhaya.png', 'image/png', '', 'matruchhaya.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/csr/army-welfare.png', 'army-welfare.png', 'image/png', '', 'army-welfare.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/csr/kshamta.png', 'kshamta.png', 'image/png', '', 'kshamta.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/csr/layer-1.png', 'layer-1.png', 'image/png', '', 'layer-1.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/life/photo-1.png', 'photo-1.png', 'image/png', '', 'photo-1.png', NULL, NULL, NULL, 'about');
-SELECT cms.media_create('/figma/about/life/photo-2.png', 'photo-2.png', 'image/png', '', 'photo-2.png', NULL, NULL, NULL, 'about');
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/mockup.png'), btrim('mockup.png'), btrim('image/png'), coalesce('', ''),
+    'mockup.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/stocks.svg'), btrim('stocks.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'stocks.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/futures.svg'), btrim('futures.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'futures.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/mutual-funds.svg'), btrim('mutual-funds.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'mutual-funds.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/option-arena.svg'), btrim('option-arena.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'option-arena.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/etf.svg'), btrim('etf.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'etf.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/ideas.svg'), btrim('ideas.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'ideas.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/home-loan.svg'), btrim('home-loan.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'home-loan.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/car-loan.svg'), btrim('car-loan.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'car-loan.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/hero/sbi-cards.svg'), btrim('sbi-cards.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'sbi-cards.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/values/service.svg'), btrim('service.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'service.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/values/transparency.svg'), btrim('transparency.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'transparency.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/values/ethics.svg'), btrim('ethics.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'ethics.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/values/politeness.svg'), btrim('politeness.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'politeness.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/values/sustainability.svg'), btrim('sustainability.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'sustainability.svg', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/awards/technology-excellence.png'), btrim('technology-excellence.png'), btrim('image/png'), coalesce('', ''),
+    'technology-excellence.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/awards/cdsl.png'), btrim('cdsl.png'), btrim('image/png'), coalesce('', ''),
+    'cdsl.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/awards/nsdl.png'), btrim('nsdl.png'), btrim('image/png'), coalesce('', ''),
+    'nsdl.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/awards/bse.png'), btrim('bse.png'), btrim('image/png'), coalesce('', ''),
+    'bse.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/csr/matruchhaya.png'), btrim('matruchhaya.png'), btrim('image/png'), coalesce('', ''),
+    'matruchhaya.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/csr/army-welfare.png'), btrim('army-welfare.png'), btrim('image/png'), coalesce('', ''),
+    'army-welfare.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/csr/kshamta.png'), btrim('kshamta.png'), btrim('image/png'), coalesce('', ''),
+    'kshamta.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/csr/layer-1.png'), btrim('layer-1.png'), btrim('image/png'), coalesce('', ''),
+    'layer-1.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/life/photo-1.png'), btrim('photo-1.png'), btrim('image/png'), coalesce('', ''),
+    'photo-1.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/about/life/photo-2.png'), btrim('photo-2.png'), btrim('image/png'), coalesce('', ''),
+    'photo-2.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('about'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
 
 INSERT INTO cms.pages (slug, name, route)
 VALUES ('about', 'About us', '/about')
@@ -8841,38 +7062,105 @@ SELECT p.id, v.section_key, v.name, v.display_order
 ON CONFLICT (page_id, section_key) DO UPDATE
    SET name = EXCLUDED.name, display_order = EXCLUDED.display_order;
 
-SELECT cms.seo_upsert('about', 'About us | SBI Securities', 'Whether you''re starting small or building long-term wealth, SBI Securities is with you every step of the way', ARRAY['about SBI Securities', 'SBICAP Securities', 'our mission', 'our values'], 'https://www.sbisecurities.in/about', NULL, NULL, NULL, 'index,follow');
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'breadcrumbs') AND collection = 'items';
-SELECT cms.content_item_create(cms.section_id_for('about', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Home","href":"/"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"About us"}$j$::jsonb), 2);
-SELECT cms.content_block_update('about', 'about-hero', pg_temp.seed_media($j${"title":"About us","subtext":"Whether you're starting small or building long-term wealth, SBI Securities is with\nyou every step of the way"}$j$::jsonb));
-SELECT cms.content_block_update('about', 'about-who', pg_temp.seed_media($j${"title":"Who are we?","paragraphs":["SBI Securities is the embodiment of trust and reliability in the world of investment solutions. We are proud to be a wholly-owned subsidiary of SBI Capital Markets Ltd and a part of the State Bank Group, India's largest and most trusted banking conglomerate.","With a rich legacy and unparalleled expertise, SBI Securities has earned its reputation as a leading player in the financial industry. Our commitment to excellence and our unwavering focus on our client's needs has made us the go-to choice for investors across categories. Trust us to help you achieve your financial goals and take your investments to new heights."]}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-mission-vision') AND collection = 'statements';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-mission-vision'), 'statements', 'mission', pg_temp.seed_media($j${"label":"Our Mission","statement":"To be an organization that inculcates true financial confidence in every Indian investor."}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-mission-vision'), 'statements', 'vision', pg_temp.seed_media($j${"label":"Our Vision","statement":"To be a trusted investment partner of choice to every Indian investor."}$j$::jsonb), 2);
-SELECT cms.content_block_update('about', 'about-values', pg_temp.seed_media($j${"title":"Our Values"}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-values') AND collection = 'values';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'service', pg_temp.seed_media($j${"title":"Service","body":"SBI Securities aims to provide customer-centric investment solutions and deliver them with integrity, excellence, and trust. It focuses on creating lasting value for customers while contributing to the growth of India's financial ecosystem.","icon_media":"@media:/figma/about/values/service.svg"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'transparency', pg_temp.seed_media($j${"title":"Transparency","body":"SBI Securities maintains transparency and accountability at every step, ensuring regulatory norms are strictly followed with due diligence. Such ethical practices strengthen customer trust and confidence.","icon_media":"@media:/figma/about/values/transparency.svg"}$j$::jsonb), 2);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'ethics', pg_temp.seed_media($j${"title":"Ethics","body":"SBI Securities proactively manages conflicts of interest in a fair and transparent manner. It continues to adhere to the highest standards of professional ethical conduct in its dealings with all stakeholders.","icon_media":"@media:/figma/about/values/ethics.svg"}$j$::jsonb), 3);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'politeness', pg_temp.seed_media($j${"title":"Politeness","body":"SBI Securities promotes a culture of respect, empathy, well-being, and inclusiveness within the workplace and across all customer interactions.","icon_media":"@media:/figma/about/values/politeness.svg"}$j$::jsonb), 4);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-values'), 'values', 'sustainability', pg_temp.seed_media($j${"title":"Sustaianability","body":"SBI Securities collaborates with all stakeholders to create a positive impact on social, economic, and ecological fronts. As a responsible corporate citizen, we embrace opportunities to develop eco-friendly products, services, and processes that drive sustainable business and a greener future.","icon_media":"@media:/figma/about/values/sustainability.svg"}$j$::jsonb), 5);
-SELECT cms.content_block_update('about', 'about-awards', pg_temp.seed_media($j${"title":"Awards & Recognitions"}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-awards') AND collection = 'awards';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-awards'), 'awards', NULL, pg_temp.seed_media($j${"title":"Technology Excellence\nAwards (2022)","text":"(Quantic) Digital Customer Experience Transformation Initiative","logo_media":"@media:/figma/about/awards/technology-excellence.png"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-awards'), 'awards', NULL, pg_temp.seed_media($j${"title":"Appreciation from\nCDSL(2021)","text":"Contribution to 3 Crore Active Accounts in CDSL (2021)","logo_media":"@media:/figma/about/awards/cdsl.png"}$j$::jsonb), 2);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-awards'), 'awards', NULL, pg_temp.seed_media($j${"title":"NSDL Star Performer\nAward (2019)","text":"Best performance in accounts growth\nrate (BIG DPs).","logo_media":"@media:/figma/about/awards/nsdl.png"}$j$::jsonb), 3);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-awards'), 'awards', NULL, pg_temp.seed_media($j${"title":"BSE Award (2019)","text":"Top performer in OFS Segment FY 2018 -19","logo_media":"@media:/figma/about/awards/bse.png"}$j$::jsonb), 4);
-SELECT cms.content_block_update('about', 'about-csr', pg_temp.seed_media($j${"title":"CSR Activities"}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-csr') AND collection = 'activities';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'tata-memorial', pg_temp.seed_media($j${"title":"TATA Memorial","text":"We proudly support TATA Memorial Centre in its mission to strengthen healthcare by contributing medical equipment that improves patient care and treatment outcomes.","image_media":"@media:/figma/about/csr/layer-1.png"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'matruchhaya', pg_temp.seed_media($j${"title":"Matruchhaya","image_media":"@media:/figma/about/csr/matruchhaya.png"}$j$::jsonb), 2);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'army-welfare', pg_temp.seed_media($j${"title":"Army Welfare","image_media":"@media:/figma/about/csr/army-welfare.png"}$j$::jsonb), 3);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-csr'), 'activities', 'kshamta', pg_temp.seed_media($j${"title":"Kshamta","image_media":"@media:/figma/about/csr/kshamta.png"}$j$::jsonb), 4);
-SELECT cms.content_block_update('about', 'about-life', pg_temp.seed_media($j${"title":"Life at SSL","cta_label":"View Openings","cta_href":"/careers"}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('about', 'about-life') AND collection = 'slides';
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-life'), 'slides', NULL, pg_temp.seed_media($j${"title":"Weekend Vibes","body":"Before the launch of our employee engagement initiative, it was observed that the employees went through immense work stress, and there was no pause from this hectic routine. Taking this work culture into consideration, the employee engagement team came up with the idea of Weekend Vibes. Despite having Employees with extraordinary talents, they didn’t have a platform to display them. Weekend Vibes was launched for employees to participate in activities like Karaoke, Bollywood Quizzes, Bolly-fit Dance Fitness sessions, and Paint Their Hearts Out at corporate office as pilot project. After witnessing fabulous participation, we intend to extend same across other locations soon.","photo_media":"@media:/figma/about/life/photo-2.png"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('about', 'about-life'), 'slides', NULL, pg_temp.seed_media($j${"title":"SSL Kalakaars","body":"2022 saw us upgrade to a ‘DIGITAL’ platform for employees to showcase their talent on WhatsApp. This helped us reach out to our talented employees from Pan India with this SSL Kalakaars group created. Employees have been using this group extensively to showcase and share their talent. Still not a part of the ‘Kalakaars’ group? Send a message to +91 80974 57041 with your Name and Employee Code.","photo_media":"@media:/figma/about/life/photo-1.png"}$j$::jsonb), 2);
+INSERT INTO cms.seo_metadata (
+    page_id, meta_title, meta_description, meta_keywords, canonical_url,
+    og_title, og_description, og_image_media_id, robots
+  )
+  VALUES (
+    (SELECT id FROM cms.pages WHERE slug = btrim('about')), coalesce('About us | SBI Securities', ''), coalesce(('Whether you''re starting small or building long-term wealth, SBI Securities is with you every step of the way')::TEXT, ''),
+    coalesce((ARRAY['about SBI Securities', 'SBICAP Securities', 'our mission', 'our values'])::TEXT[], '{}'), 'https://www.sbisecurities.in/about', (NULL)::TEXT, (NULL)::TEXT,
+    (NULL)::BIGINT, coalesce(nullif(btrim('index,follow'), ''), 'index,follow')
+  )
+  ON CONFLICT (page_id) DO UPDATE
+     SET meta_title        = EXCLUDED.meta_title,
+         meta_description  = EXCLUDED.meta_description,
+         meta_keywords     = EXCLUDED.meta_keywords,
+         canonical_url     = EXCLUDED.canonical_url,
+         og_title          = EXCLUDED.og_title,
+         og_description    = EXCLUDED.og_description,
+         og_image_media_id = EXCLUDED.og_image_media_id,
+         robots            = EXCLUDED.robots;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('breadcrumbs')) AND collection = 'items';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Home","href":"/"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"About us"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-hero')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"About us","subtext":"Whether you're starting small or building long-term wealth, SBI Securities is with\nyou every step of the way"}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-who')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Who are we?","paragraphs":["SBI Securities is the embodiment of trust and reliability in the world of investment solutions. We are proud to be a wholly-owned subsidiary of SBI Capital Markets Ltd and a part of the State Bank Group, India's largest and most trusted banking conglomerate.","With a rich legacy and unparalleled expertise, SBI Securities has earned its reputation as a leading player in the financial industry. Our commitment to excellence and our unwavering focus on our client's needs has made us the go-to choice for investors across categories. Trust us to help you achieve your financial goals and take your investments to new heights."]}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-mission-vision')) AND collection = 'statements';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-mission-vision')))::BIGINT, btrim('statements'), nullif(btrim(coalesce('mission', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Our Mission","statement":"To be an organization that inculcates true financial confidence in every Indian investor."}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-mission-vision')))::BIGINT AND collection = btrim('statements'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-mission-vision')))::BIGINT, btrim('statements'), nullif(btrim(coalesce('vision', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Our Vision","statement":"To be a trusted investment partner of choice to every Indian investor."}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-mission-vision')))::BIGINT AND collection = btrim('statements'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Our Values"}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')) AND collection = 'values';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT, btrim('values'), nullif(btrim(coalesce('service', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Service","body":"SBI Securities aims to provide customer-centric investment solutions and deliver them with integrity, excellence, and trust. It focuses on creating lasting value for customers while contributing to the growth of India's financial ecosystem.","icon_media":"@media:/figma/about/values/service.svg"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT AND collection = btrim('values'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT, btrim('values'), nullif(btrim(coalesce('transparency', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Transparency","body":"SBI Securities maintains transparency and accountability at every step, ensuring regulatory norms are strictly followed with due diligence. Such ethical practices strengthen customer trust and confidence.","icon_media":"@media:/figma/about/values/transparency.svg"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT AND collection = btrim('values'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT, btrim('values'), nullif(btrim(coalesce('ethics', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Ethics","body":"SBI Securities proactively manages conflicts of interest in a fair and transparent manner. It continues to adhere to the highest standards of professional ethical conduct in its dealings with all stakeholders.","icon_media":"@media:/figma/about/values/ethics.svg"}$j$::jsonb) AS e))::JSONB,
+        coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT AND collection = btrim('values'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT, btrim('values'), nullif(btrim(coalesce('politeness', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Politeness","body":"SBI Securities promotes a culture of respect, empathy, well-being, and inclusiveness within the workplace and across all customer interactions.","icon_media":"@media:/figma/about/values/politeness.svg"}$j$::jsonb) AS e))::JSONB,
+        coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT AND collection = btrim('values'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT, btrim('values'), nullif(btrim(coalesce('sustainability', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Sustaianability","body":"SBI Securities collaborates with all stakeholders to create a positive impact on social, economic, and ecological fronts. As a responsible corporate citizen, we embrace opportunities to develop eco-friendly products, services, and processes that drive sustainable business and a greener future.","icon_media":"@media:/figma/about/values/sustainability.svg"}$j$::jsonb) AS e))::JSONB,
+        coalesce(5, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-values')))::BIGINT AND collection = btrim('values'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Awards & Recognitions"}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')) AND collection = 'awards';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT, btrim('awards'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Technology Excellence\nAwards (2022)","text":"(Quantic) Digital Customer Experience Transformation Initiative","logo_media":"@media:/figma/about/awards/technology-excellence.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT AND collection = btrim('awards'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT, btrim('awards'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Appreciation from\nCDSL(2021)","text":"Contribution to 3 Crore Active Accounts in CDSL (2021)","logo_media":"@media:/figma/about/awards/cdsl.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT AND collection = btrim('awards'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT, btrim('awards'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"NSDL Star Performer\nAward (2019)","text":"Best performance in accounts growth\nrate (BIG DPs).","logo_media":"@media:/figma/about/awards/nsdl.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT AND collection = btrim('awards'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT, btrim('awards'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"BSE Award (2019)","text":"Top performer in OFS Segment FY 2018 -19","logo_media":"@media:/figma/about/awards/bse.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-awards')))::BIGINT AND collection = btrim('awards'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"CSR Activities"}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')) AND collection = 'activities';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT, btrim('activities'), nullif(btrim(coalesce('tata-memorial', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"TATA Memorial","text":"We proudly support TATA Memorial Centre in its mission to strengthen healthcare by contributing medical equipment that improves patient care and treatment outcomes.","image_media":"@media:/figma/about/csr/layer-1.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT AND collection = btrim('activities'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT, btrim('activities'), nullif(btrim(coalesce('matruchhaya', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Matruchhaya","image_media":"@media:/figma/about/csr/matruchhaya.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT AND collection = btrim('activities'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT, btrim('activities'), nullif(btrim(coalesce('army-welfare', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Army Welfare","image_media":"@media:/figma/about/csr/army-welfare.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT AND collection = btrim('activities'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT, btrim('activities'), nullif(btrim(coalesce('kshamta', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Kshamta","image_media":"@media:/figma/about/csr/kshamta.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-csr')))::BIGINT AND collection = btrim('activities'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Life at SSL","cta_label":"View Openings","cta_href":"/careers"}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')) AND collection = 'slides';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')))::BIGINT, btrim('slides'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Weekend Vibes","body":"Before the launch of our employee engagement initiative, it was observed that the employees went through immense work stress, and there was no pause from this hectic routine. Taking this work culture into consideration, the employee engagement team came up with the idea of Weekend Vibes. Despite having Employees with extraordinary talents, they didn’t have a platform to display them. Weekend Vibes was launched for employees to participate in activities like Karaoke, Bollywood Quizzes, Bolly-fit Dance Fitness sessions, and Paint Their Hearts Out at corporate office as pilot project. After witnessing fabulous participation, we intend to extend same across other locations soon.","photo_media":"@media:/figma/about/life/photo-2.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')))::BIGINT AND collection = btrim('slides'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')))::BIGINT, btrim('slides'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"SSL Kalakaars","body":"2022 saw us upgrade to a ‘DIGITAL’ platform for employees to showcase their talent on WhatsApp. This helped us reach out to our talented employees from Pan India with this SSL Kalakaars group created. Employees have been using this group extensively to showcase and share their talent. Still not a part of the ‘Kalakaars’ group? Send a message to +91 80974 57041 with your Name and Employee Code.","photo_media":"@media:/figma/about/life/photo-1.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('about') AND s.section_key = btrim('about-life')))::BIGINT AND collection = btrim('slides'))));
 
 
 -- ==========================================================================
@@ -8891,28 +7179,196 @@ SELECT cms.content_item_create(cms.section_id_for('about', 'about-life'), 'slide
 SET search_path = cms, public;
 
 
--- Media ids are not known until the assets are registered, so content below
--- names an image as "@media:<url>" and this resolves it. Dropped on commit.
-CREATE OR REPLACE FUNCTION pg_temp.seed_media(p JSONB) RETURNS JSONB
-LANGUAGE sql AS $$
-  SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(
-           e.key,
-           CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string'
-                THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8)))
-                ELSE e.value END), '{}'::jsonb))
-    FROM jsonb_each(p) AS e;
-$$;
-
-SELECT cms.media_create('/figma/leadership/leader-1.png', 'leader-1.png', 'image/png', '', 'leader-1.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-1-detail.png', 'leader-1-detail.png', 'image/png', '', 'leader-1-detail.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-2.png', 'leader-2.png', 'image/png', '', 'leader-2.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-3.png', 'leader-3.png', 'image/png', '', 'leader-3.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-4.png', 'leader-4.png', 'image/png', '', 'leader-4.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-5.png', 'leader-5.png', 'image/png', '', 'leader-5.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-6.png', 'leader-6.png', 'image/png', '', 'leader-6.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-7-overlay.png', 'leader-7-overlay.png', 'image/png', '', 'leader-7-overlay.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-8.png', 'leader-8.png', 'image/png', '', 'leader-8.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-9-overlay.png', 'leader-9-overlay.png', 'image/png', '', 'leader-9-overlay.png', NULL, NULL, NULL, 'leadership');
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-1.png'), btrim('leader-1.png'), btrim('image/png'), coalesce('', ''),
+    'leader-1.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-1-detail.png'), btrim('leader-1-detail.png'), btrim('image/png'), coalesce('', ''),
+    'leader-1-detail.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-2.png'), btrim('leader-2.png'), btrim('image/png'), coalesce('', ''),
+    'leader-2.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-3.png'), btrim('leader-3.png'), btrim('image/png'), coalesce('', ''),
+    'leader-3.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-4.png'), btrim('leader-4.png'), btrim('image/png'), coalesce('', ''),
+    'leader-4.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-5.png'), btrim('leader-5.png'), btrim('image/png'), coalesce('', ''),
+    'leader-5.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-6.png'), btrim('leader-6.png'), btrim('image/png'), coalesce('', ''),
+    'leader-6.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-7-overlay.png'), btrim('leader-7-overlay.png'), btrim('image/png'), coalesce('', ''),
+    'leader-7-overlay.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-8.png'), btrim('leader-8.png'), btrim('image/png'), coalesce('', ''),
+    'leader-8.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-9-overlay.png'), btrim('leader-9-overlay.png'), btrim('image/png'), coalesce('', ''),
+    'leader-9-overlay.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
 
 INSERT INTO cms.pages (slug, name, route)
 VALUES ('leadership', 'Leadership', '/leadership')
@@ -8933,27 +7389,76 @@ SELECT p.id, v.section_key, v.name, v.display_order
 ON CONFLICT (page_id, section_key) DO UPDATE
    SET name = EXCLUDED.name, display_order = EXCLUDED.display_order;
 
-SELECT cms.seo_upsert('leadership', 'Our Leaders | SBI Securities', 'Meet the leaders behind SBI Securities.', ARRAY['SBI Securities leadership', 'board of directors', 'managing team'], 'https://www.sbisecurities.in/leadership', NULL, NULL, NULL, 'index,follow');
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership', 'breadcrumbs') AND collection = 'items';
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Home","href":"/"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Our Leaders"}$j$::jsonb), 2);
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership', 'detail-breadcrumbs') AND collection = 'items';
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'detail-breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Home","href":"/"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'detail-breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Our Leaders","href":"/leadership"}$j$::jsonb), 2);
-SELECT cms.content_block_update('leadership', 'leadership-banner', pg_temp.seed_media($j${"heading":"Meet the Leaders Behind SBI Securities."}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership', 'leadership-tabs') AND collection = 'tabs';
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leadership-tabs'), 'tabs', 'board', pg_temp.seed_media($j${"label":"Board of Directors"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leadership-tabs'), 'tabs', 'managing', pg_temp.seed_media($j${"label":"Managing Team"}$j$::jsonb), 2);
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership', 'leaders') AND collection = 'leaders';
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'ashwini-kumar-tewari', pg_temp.seed_media($j${"slug":"ashwini-kumar-tewari","name":"Shri Ashwini Kumar Tewari","role":"Senior Vice President of Financial Services","groups":["board"],"photo_media":"@media:/figma/leadership/leader-1.png","bio":["Shri Ashwini Kumar Tewari is a career banker and started his career in SBI in the year 1991 as a Probationary Officer and has spent more than three decades with the bank in India and abroad in various assignments.","Presently since 21.11.2023, he is the Managing Director (Corporate Banking and Subsidiaries) of State Bank of India and a Whole Time Director handling the portfolio of Large Corporate and Commercial Credit business of the Bank alongwith Associates & Subsidiaries of the Bank. This includes major non-bank business like Credit cards, Mutual Fund, Life & General Insurance, Capital Markets, Custodial Services etc. and serving on the boards of all these companies.","Prior to this assignment, he was Managing Director (Risk, Compliance and Stressed Assets) since June 2022. There he was focusing on driving Climate Risk Management in the bank and shaping the Stressed Assets Strategy of the bank. Earlier he was the Managing Director, handling International Banking, Information Technology and Non-Bank Subsidiaries of the Bank from January 2021. He was also involved in a big refresh in the technology space in SBI. Prior to becoming Managing Director at SBI, he served as Managing Director and CEO of SBI Cards and Payment Services Ltd where he oversaw key partnerships inked with GPay, PayTM, BPCL etc. and steered the company through the immediate aftermath of the Covid period.","Earlier, he was the Country Head of the US Operations of State Bank of India from April 2017 to July 2020. Prior to that he was the Regional Head and General Manager, East Asia, for SBI, based in Hong Kong.","Over the years, he held other leadership positions at State Bank of India, including, the Deputy General Manager (Operations & Information Systems) International Banking, Head of SBI’s Cash Management, Regional Manager, Branch Head, among others.","An Electrical Engineer by degree, he is a Certified Associate of Indian Institute of Bankers (CAIIB), Certified Financial Planner (CFP) and has done a Certificate Course in Management from XLRI."]}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'virendra-bansal', pg_temp.seed_media($j${"slug":"virendra-bansal","name":"Shri Virendra Bansal","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-2.png"}$j$::jsonb), 2);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'gitika-kapoor', pg_temp.seed_media($j${"slug":"gitika-kapoor","name":"Dr. Gitika Kapoor","role":"Independent Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-3.png"}$j$::jsonb), 3);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'sharad-sharma', pg_temp.seed_media($j${"slug":"sharad-sharma","name":"Shri Sharad Sharma","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-4.png"}$j$::jsonb), 4);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'dp-singh', pg_temp.seed_media($j${"slug":"dp-singh","name":"Shri D.P Singh","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-5.png"}$j$::jsonb), 5);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'manoj-kumar', pg_temp.seed_media($j${"slug":"manoj-kumar","name":"Shri Manoj Kumar","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-6.png"}$j$::jsonb), 6);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'atul-srivastava', pg_temp.seed_media($j${"slug":"atul-srivastava","name":"Shri Atul Srivastava","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-7-overlay.png"}$j$::jsonb), 7);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'baldev-prakash', pg_temp.seed_media($j${"slug":"baldev-prakash","name":"Shri Baldev Prakash","role":"Managing Director & CEO","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-8.png"}$j$::jsonb), 8);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'vikas-bhargava', pg_temp.seed_media($j${"slug":"vikas-bhargava","name":"Shri Vikas Bhargava","role":"Chief Financial Officer and Whole-Time Director","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-9-overlay.png"}$j$::jsonb), 9);
+INSERT INTO cms.seo_metadata (
+    page_id, meta_title, meta_description, meta_keywords, canonical_url,
+    og_title, og_description, og_image_media_id, robots
+  )
+  VALUES (
+    (SELECT id FROM cms.pages WHERE slug = btrim('leadership')), coalesce('Our Leaders | SBI Securities', ''), coalesce('Meet the leaders behind SBI Securities.', ''),
+    coalesce((ARRAY['SBI Securities leadership', 'board of directors', 'managing team'])::TEXT[], '{}'), 'https://www.sbisecurities.in/leadership', (NULL)::TEXT, (NULL)::TEXT,
+    (NULL)::BIGINT, coalesce(nullif(btrim('index,follow'), ''), 'index,follow')
+  )
+  ON CONFLICT (page_id) DO UPDATE
+     SET meta_title        = EXCLUDED.meta_title,
+         meta_description  = EXCLUDED.meta_description,
+         meta_keywords     = EXCLUDED.meta_keywords,
+         canonical_url     = EXCLUDED.canonical_url,
+         og_title          = EXCLUDED.og_title,
+         og_description    = EXCLUDED.og_description,
+         og_image_media_id = EXCLUDED.og_image_media_id,
+         robots            = EXCLUDED.robots;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('breadcrumbs')) AND collection = 'items';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Home","href":"/"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Our Leaders"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('detail-breadcrumbs')) AND collection = 'items';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('detail-breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Home","href":"/"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('detail-breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('detail-breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Our Leaders","href":"/leadership"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('detail-breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-banner')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"heading":"Meet the Leaders Behind SBI Securities."}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-tabs')) AND collection = 'tabs';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-tabs')))::BIGINT, btrim('tabs'), nullif(btrim(coalesce('board', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Board of Directors"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-tabs')))::BIGINT AND collection = btrim('tabs'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-tabs')))::BIGINT, btrim('tabs'), nullif(btrim(coalesce('managing', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Managing Team"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-tabs')))::BIGINT AND collection = btrim('tabs'))));
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')) AND collection = 'leaders';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('ashwini-kumar-tewari', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"ashwini-kumar-tewari","name":"Shri Ashwini Kumar Tewari","role":"Senior Vice President of Financial Services","groups":["board"],"photo_media":"@media:/figma/leadership/leader-1.png","bio":["Shri Ashwini Kumar Tewari is a career banker and started his career in SBI in the year 1991 as a Probationary Officer and has spent more than three decades with the bank in India and abroad in various assignments.","Presently since 21.11.2023, he is the Managing Director (Corporate Banking and Subsidiaries) of State Bank of India and a Whole Time Director handling the portfolio of Large Corporate and Commercial Credit business of the Bank alongwith Associates & Subsidiaries of the Bank. This includes major non-bank business like Credit cards, Mutual Fund, Life & General Insurance, Capital Markets, Custodial Services etc. and serving on the boards of all these companies.","Prior to this assignment, he was Managing Director (Risk, Compliance and Stressed Assets) since June 2022. There he was focusing on driving Climate Risk Management in the bank and shaping the Stressed Assets Strategy of the bank. Earlier he was the Managing Director, handling International Banking, Information Technology and Non-Bank Subsidiaries of the Bank from January 2021. He was also involved in a big refresh in the technology space in SBI. Prior to becoming Managing Director at SBI, he served as Managing Director and CEO of SBI Cards and Payment Services Ltd where he oversaw key partnerships inked with GPay, PayTM, BPCL etc. and steered the company through the immediate aftermath of the Covid period.","Earlier, he was the Country Head of the US Operations of State Bank of India from April 2017 to July 2020. Prior to that he was the Regional Head and General Manager, East Asia, for SBI, based in Hong Kong.","Over the years, he held other leadership positions at State Bank of India, including, the Deputy General Manager (Operations & Information Systems) International Banking, Head of SBI’s Cash Management, Regional Manager, Branch Head, among others.","An Electrical Engineer by degree, he is a Certified Associate of Indian Institute of Bankers (CAIIB), Certified Financial Planner (CFP) and has done a Certificate Course in Management from XLRI."]}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('virendra-bansal', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"virendra-bansal","name":"Shri Virendra Bansal","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-2.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('gitika-kapoor', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"gitika-kapoor","name":"Dr. Gitika Kapoor","role":"Independent Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-3.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('sharad-sharma', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"sharad-sharma","name":"Shri Sharad Sharma","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-4.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('dp-singh', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"dp-singh","name":"Shri D.P Singh","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-5.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(5, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('manoj-kumar', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"manoj-kumar","name":"Shri Manoj Kumar","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-6.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(6, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('atul-srivastava', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"atul-srivastava","name":"Shri Atul Srivastava","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-7-overlay.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(7, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('baldev-prakash', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"baldev-prakash","name":"Shri Baldev Prakash","role":"Managing Director & CEO","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-8.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(8, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('vikas-bhargava', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"vikas-bhargava","name":"Shri Vikas Bhargava","role":"Chief Financial Officer and Whole-Time Director","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-9-overlay.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(9, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
 
 
 -- ==========================================================================
@@ -8978,19 +7483,64 @@ SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'lea
 --
 -- -- Media ids are not known until the assets are registered, so content below
 -- -- names an image as "@media:<url>" and this resolves it. Dropped on commit.
--- CREATE OR REPLACE FUNCTION pg_temp.seed_media(p JSONB) RETURNS JSONB
--- LANGUAGE sql AS $$
---   SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(
---            e.key,
---            CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string'
---                 THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8)))
---                 ELSE e.value END), '{}'::jsonb))
---     FROM jsonb_each(p) AS e;
--- $$;
+-- --
+-- INSERT INTO cms.media_assets (
+--     url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+--   )
+--   VALUES (
+--     btrim('/figma/sector/news/eternal.png'), btrim('eternal.png'), btrim('image/png'), coalesce('', ''),
+--     'eternal.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('sector'), ''), 'general'),
+--     (NULL)::BIGINT
+--   )
 --
--- SELECT cms.media_create('/figma/sector/news/eternal.png', 'eternal.png', 'image/png', '', 'eternal.png', NULL, NULL, NULL, 'sector');
--- SELECT cms.media_create('/figma/sector/news/rupee.png', 'rupee.png', 'image/png', '', 'rupee.png', NULL, NULL, NULL, 'sector');
--- SELECT cms.media_create('/figma/sector/news/ola.png', 'ola.png', 'image/png', '', 'ola.png', NULL, NULL, NULL, 'sector');
+--
+--   ON CONFLICT (url) DO UPDATE
+--      SET file_name = EXCLUDED.file_name,
+--          mime_type = EXCLUDED.mime_type,
+--          alt_text  = EXCLUDED.alt_text,
+--          title     = EXCLUDED.title,
+--          byte_size = EXCLUDED.byte_size,
+--          width     = EXCLUDED.width,
+--          height    = EXCLUDED.height,
+--          folder    = EXCLUDED.folder;
+-- INSERT INTO cms.media_assets (
+--     url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+--   )
+--   VALUES (
+--     btrim('/figma/sector/news/rupee.png'), btrim('rupee.png'), btrim('image/png'), coalesce('', ''),
+--     'rupee.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('sector'), ''), 'general'),
+--     (NULL)::BIGINT
+--   )
+--
+--
+--   ON CONFLICT (url) DO UPDATE
+--      SET file_name = EXCLUDED.file_name,
+--          mime_type = EXCLUDED.mime_type,
+--          alt_text  = EXCLUDED.alt_text,
+--          title     = EXCLUDED.title,
+--          byte_size = EXCLUDED.byte_size,
+--          width     = EXCLUDED.width,
+--          height    = EXCLUDED.height,
+--          folder    = EXCLUDED.folder;
+-- INSERT INTO cms.media_assets (
+--     url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+--   )
+--   VALUES (
+--     btrim('/figma/sector/news/ola.png'), btrim('ola.png'), btrim('image/png'), coalesce('', ''),
+--     'ola.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('sector'), ''), 'general'),
+--     (NULL)::BIGINT
+--   )
+--
+--
+--   ON CONFLICT (url) DO UPDATE
+--      SET file_name = EXCLUDED.file_name,
+--          mime_type = EXCLUDED.mime_type,
+--          alt_text  = EXCLUDED.alt_text,
+--          title     = EXCLUDED.title,
+--          byte_size = EXCLUDED.byte_size,
+--          width     = EXCLUDED.width,
+--          height    = EXCLUDED.height,
+--          folder    = EXCLUDED.folder;
 --
 -- INSERT INTO cms.pages (slug, name, route)
 -- VALUES ('sector', 'Sector Snapshot', '/sector')
@@ -9013,40 +7563,108 @@ SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'lea
 -- ON CONFLICT (page_id, section_key) DO UPDATE
 --    SET name = EXCLUDED.name, display_order = EXCLUDED.display_order;
 --
--- SELECT cms.seo_upsert('sector', 'Sector Snapshot | SBI Securities', 'Track how every sector is performing across NSE and BSE.', ARRAY['sector snapshot', 'NSE sectors', 'BSE sectors', 'sector PE'], 'https://www.sbisecurities.in/sector', NULL, NULL, NULL, 'index,follow');
--- DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('sector', 'breadcrumbs') AND collection = 'items';
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Home","href":"/"}$j$::jsonb), 1);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Sector Snapshot"}$j$::jsonb), 2);
--- SELECT cms.content_block_update('sector', 'sector-snapshot', pg_temp.seed_media($j${"title":"Sector Snapshot","table_view_label":"Table view","card_view_label":"Card view","heatmap_view_label":"Heatmap view","pagination_label":"Sector pages","table_page_size":12,"card_page_size":6,"col_name":"Sector Name","col_day_change":"Day Change %","col_stocks":"No. of Stocks","col_adv_dec":"Adv/Dec","col_ratio":"Adv/Dec Ratio","col_cap_pct":"Market Cap (%)","col_cap":"Market Cap (Cr.)","col_pe":"Sector PE","advance_label":"Advance","decline_label":"Decline","ratio_label":"Ratio:","day_change_label":"Day Change %","fact_stocks":"No. of\nStocks","fact_cap_pct":"Mkt Cap\n(%)","fact_cap":"Mkt Cap\n(Cr)","fact_pe":"Sector\nPE"}$j$::jsonb));
--- DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('sector', 'sector-snapshot') AND collection = 'tabs';
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sector-snapshot'), 'tabs', 'overview', pg_temp.seed_media($j${"label":"Overview"}$j$::jsonb), 1);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sector-snapshot'), 'tabs', 'performance', pg_temp.seed_media($j${"label":"Performance"}$j$::jsonb), 2);
--- DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('sector', 'sector-snapshot') AND collection = 'exchanges';
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sector-snapshot'), 'exchanges', 'all', pg_temp.seed_media($j${"label":"All"}$j$::jsonb), 1);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sector-snapshot'), 'exchanges', 'nse', pg_temp.seed_media($j${"label":"NSE"}$j$::jsonb), 2);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sector-snapshot'), 'exchanges', 'bse', pg_temp.seed_media($j${"label":"BSE"}$j$::jsonb), 3);
--- DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('sector', 'sectors') AND collection = 'sectors';
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Telecommunications Equipment","stocks":834,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"80.25 Cr","pe":1.8,"day_change":0.62,"exchanges":["nse","bse"]}$j$::jsonb), 1);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Consumer Durables","stocks":142,"advancing":64,"declining":56,"adv_dec_ratio":242.2,"market_cap_pct":10,"market_cap":"10 Cr","pe":242.2,"day_change":-0.34,"exchanges":["nse"]}$j$::jsonb), 2);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Diversified Consumer Services","stocks":245,"advancing":64,"declining":56,"adv_dec_ratio":0.8,"market_cap_pct":10,"market_cap":"8 Cr","pe":65.35,"day_change":1.12,"exchanges":["nse","bse"]}$j$::jsonb), 3);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Healthcare","stocks":222,"advancing":64,"declining":56,"adv_dec_ratio":242.2,"market_cap_pct":10,"market_cap":"100 Cr","pe":22.67,"day_change":0.18,"exchanges":["bse"]}$j$::jsonb), 4);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Financial Services","stocks":176,"advancing":64,"declining":56,"adv_dec_ratio":1.25,"market_cap_pct":10,"market_cap":"45.27 Cr","pe":0.8,"day_change":-1.04,"exchanges":["nse","bse"]}$j$::jsonb), 5);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Information Technology","stocks":145,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"12.76 Cr","pe":80.46,"day_change":2.31,"exchanges":["nse"]}$j$::jsonb), 6);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Realty","stocks":203,"advancing":64,"declining":56,"adv_dec_ratio":0.6,"market_cap_pct":10,"market_cap":"98.78 Cr","pe":80.55,"day_change":-0.72,"exchanges":["nse","bse"]}$j$::jsonb), 7);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Capital Goods","stocks":666,"advancing":64,"declining":56,"adv_dec_ratio":1.25,"market_cap_pct":10,"market_cap":"98.78 Cr","pe":22.67,"day_change":0.45,"exchanges":["bse"]}$j$::jsonb), 8);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Metals & Mining","stocks":100,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"20 Cr","pe":0.8,"day_change":-2.15,"exchanges":["nse"]}$j$::jsonb), 9);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Automobile & Auto Components","stocks":87,"advancing":64,"declining":56,"adv_dec_ratio":1.34,"market_cap_pct":10,"market_cap":"30.05 Cr","pe":65.35,"day_change":0.9,"exchanges":["nse","bse"]}$j$::jsonb), 10);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Oil, Gas & Consumable Fuels","stocks":100,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"20 Cr","pe":0.8,"day_change":-0.08,"exchanges":["nse"]}$j$::jsonb), 11);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'sectors'), 'sectors', NULL, pg_temp.seed_media($j${"name":"Fast Moving Consumer Goods","stocks":29,"advancing":64,"declining":56,"adv_dec_ratio":1.1,"market_cap_pct":24.65,"market_cap":"₹12.18L","pe":48.7,"day_change":0.62,"exchanges":["nse","bse"]}$j$::jsonb), 12);
--- SELECT cms.content_block_update('sector', 'market-news', pg_temp.seed_media($j${"title":"Market News","more_label":"Read More","all_label":"All market news","all_href":"#market-news"}$j$::jsonb));
--- DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('sector', 'market-news') AND collection = 'stories';
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'market-news'), 'stories', NULL, pg_temp.seed_media($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/eternal.png"}$j$::jsonb), 1);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'market-news'), 'stories', NULL, pg_temp.seed_media($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/eternal.png"}$j$::jsonb), 2);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'market-news'), 'stories', NULL, pg_temp.seed_media($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/rupee.png"}$j$::jsonb), 3);
--- SELECT cms.content_item_create(cms.section_id_for('sector', 'market-news'), 'stories', NULL, pg_temp.seed_media($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/ola.png"}$j$::jsonb), 4);
+-- INSERT INTO cms.seo_metadata (
+--     page_id, meta_title, meta_description, meta_keywords, canonical_url,
+--     og_title, og_description, og_image_media_id, robots
+--   )
+--   VALUES (
+--     (SELECT id FROM cms.pages WHERE slug = btrim('sector')), coalesce('Sector Snapshot | SBI Securities', ''), coalesce('Track how every sector is performing across NSE and BSE.', ''),
+--     coalesce((ARRAY['sector snapshot', 'NSE sectors', 'BSE sectors', 'sector PE'])::TEXT[], '{}'), 'https://www.sbisecurities.in/sector', (NULL)::TEXT, (NULL)::TEXT,
+--     (NULL)::BIGINT, coalesce(nullif(btrim('index,follow'), ''), 'index,follow')
+--   )
+--   ON CONFLICT (page_id) DO UPDATE
+--      SET meta_title        = EXCLUDED.meta_title,
+--          meta_description  = EXCLUDED.meta_description,
+--          meta_keywords     = EXCLUDED.meta_keywords,
+--          canonical_url     = EXCLUDED.canonical_url,
+--          og_title          = EXCLUDED.og_title,
+--          og_description    = EXCLUDED.og_description,
+--          og_image_media_id = EXCLUDED.og_image_media_id,
+--          robots            = EXCLUDED.robots;
+-- DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('breadcrumbs')) AND collection = 'items';
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Home","href":"/"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Sector Snapshot"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+-- INSERT INTO cms.content_blocks (section_id, data)
+-- VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Sector Snapshot","table_view_label":"Table view","card_view_label":"Card view","heatmap_view_label":"Heatmap view","pagination_label":"Sector pages","table_page_size":12,"card_page_size":6,"col_name":"Sector Name","col_day_change":"Day Change %","col_stocks":"No. of Stocks","col_adv_dec":"Adv/Dec","col_ratio":"Adv/Dec Ratio","col_cap_pct":"Market Cap (%)","col_cap":"Market Cap (Cr.)","col_pe":"Sector PE","advance_label":"Advance","decline_label":"Decline","ratio_label":"Ratio:","day_change_label":"Day Change %","fact_stocks":"No. of\nStocks","fact_cap_pct":"Mkt Cap\n(%)","fact_cap":"Mkt Cap\n(Cr)","fact_pe":"Sector\nPE"}$j$::jsonb) AS e))::JSONB)
+-- ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+-- DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')) AND collection = 'tabs';
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT, btrim('tabs'), nullif(btrim(coalesce('overview', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Overview"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT AND collection = btrim('tabs'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT, btrim('tabs'), nullif(btrim(coalesce('performance', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Performance"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT AND collection = btrim('tabs'))));
+-- DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')) AND collection = 'exchanges';
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT, btrim('exchanges'), nullif(btrim(coalesce('all', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"All"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT AND collection = btrim('exchanges'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT, btrim('exchanges'), nullif(btrim(coalesce('nse', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"NSE"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT AND collection = btrim('exchanges'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT, btrim('exchanges'), nullif(btrim(coalesce('bse', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"BSE"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sector-snapshot')))::BIGINT AND collection = btrim('exchanges'))));
+-- DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')) AND collection = 'sectors';
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Telecommunications Equipment","stocks":834,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"80.25 Cr","pe":1.8,"day_change":0.62,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Consumer Durables","stocks":142,"advancing":64,"declining":56,"adv_dec_ratio":242.2,"market_cap_pct":10,"market_cap":"10 Cr","pe":242.2,"day_change":-0.34,"exchanges":["nse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Diversified Consumer Services","stocks":245,"advancing":64,"declining":56,"adv_dec_ratio":0.8,"market_cap_pct":10,"market_cap":"8 Cr","pe":65.35,"day_change":1.12,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Healthcare","stocks":222,"advancing":64,"declining":56,"adv_dec_ratio":242.2,"market_cap_pct":10,"market_cap":"100 Cr","pe":22.67,"day_change":0.18,"exchanges":["bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Financial Services","stocks":176,"advancing":64,"declining":56,"adv_dec_ratio":1.25,"market_cap_pct":10,"market_cap":"45.27 Cr","pe":0.8,"day_change":-1.04,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(5, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Information Technology","stocks":145,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"12.76 Cr","pe":80.46,"day_change":2.31,"exchanges":["nse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(6, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Realty","stocks":203,"advancing":64,"declining":56,"adv_dec_ratio":0.6,"market_cap_pct":10,"market_cap":"98.78 Cr","pe":80.55,"day_change":-0.72,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(7, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Capital Goods","stocks":666,"advancing":64,"declining":56,"adv_dec_ratio":1.25,"market_cap_pct":10,"market_cap":"98.78 Cr","pe":22.67,"day_change":0.45,"exchanges":["bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(8, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Metals & Mining","stocks":100,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"20 Cr","pe":0.8,"day_change":-2.15,"exchanges":["nse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(9, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Automobile & Auto Components","stocks":87,"advancing":64,"declining":56,"adv_dec_ratio":1.34,"market_cap_pct":10,"market_cap":"30.05 Cr","pe":65.35,"day_change":0.9,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(10, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Oil, Gas & Consumable Fuels","stocks":100,"advancing":64,"declining":56,"adv_dec_ratio":1.8,"market_cap_pct":10,"market_cap":"20 Cr","pe":0.8,"day_change":-0.08,"exchanges":["nse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(11, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT, btrim('sectors'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"name":"Fast Moving Consumer Goods","stocks":29,"advancing":64,"declining":56,"adv_dec_ratio":1.1,"market_cap_pct":24.65,"market_cap":"₹12.18L","pe":48.7,"day_change":0.62,"exchanges":["nse","bse"]}$j$::jsonb) AS e))::JSONB,
+--         coalesce(12, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('sectors')))::BIGINT AND collection = btrim('sectors'))));
+-- INSERT INTO cms.content_blocks (section_id, data)
+-- VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Market News","more_label":"Read More","all_label":"All market news","all_href":"#market-news"}$j$::jsonb) AS e))::JSONB)
+-- ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+-- DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')) AND collection = 'stories';
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT, btrim('stories'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/eternal.png"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT AND collection = btrim('stories'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT, btrim('stories'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/eternal.png"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT AND collection = btrim('stories'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT, btrim('stories'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/rupee.png"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT AND collection = btrim('stories'))));
+-- INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+-- VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT, btrim('stories'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"title":"Eternal Q1 Net Profit Jumps Nearly Four-Fold to Rs 92 Cr","date":"26 Jul 2026","time":"06:45 PM IST","href":"#market-news","image_media":"@media:/figma/sector/news/ola.png"}$j$::jsonb) AS e))::JSONB,
+--         coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('sector') AND s.section_key = btrim('market-news')))::BIGINT AND collection = btrim('stories'))));
 -- COMMIT;
-
-SELECT 1;
+--
+-- SELECT 1;
+--
 
 
 -- ==========================================================================
@@ -9083,7 +7701,7 @@ BEGIN
      WHERE p.slug IN ('about', 'leadership' /* , 'sector' — Sprint 2 */)
        AND s.section_key IN ('faq', 'app-promo', 'sticky-nudge', 'research')
   LOOP
-    v_home := cms.section_id_for('home', v_target.key);
+    v_home := (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim(v_target.key));
     v_dest := v_target.section_id;
     CONTINUE WHEN v_home IS NULL;
 
@@ -9162,16 +7780,19 @@ $connect$;
 --
 --   psql -U sbi_cms -h localhost -d sbi_cms -f db/grant-api-role.sql
 --
--- Plain SQL, so pgAdmin's Query Tool can run it too. Safe to repeat. It is the
--- same block migration 016 ends with, for the case where the role was created
--- after the migration ran.
+-- Plain SQL, so pgAdmin's Query Tool can run it too. Safe to repeat.
+--
+-- cms-backend now runs plain SQL, so its role needs table access. It also keeps
+-- EXECUTE for the few payload functions left (migration 025).
 -- ============================================================================
 
 GRANT USAGE ON SCHEMA cms TO sbi_cms_api;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA cms TO sbi_cms_api;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA cms TO sbi_cms_api;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA cms TO sbi_cms_api;
 ALTER DEFAULT PRIVILEGES IN SCHEMA cms GRANT EXECUTE ON FUNCTIONS TO sbi_cms_api;
-REVOKE ALL ON ALL TABLES IN SCHEMA cms FROM sbi_cms_api;
-REVOKE ALL ON ALL SEQUENCES IN SCHEMA cms FROM sbi_cms_api;
+ALTER DEFAULT PRIVILEGES IN SCHEMA cms GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO sbi_cms_api;
+ALTER DEFAULT PRIVILEGES IN SCHEMA cms GRANT USAGE, SELECT ON SEQUENCES TO sbi_cms_api;
 
 
 -- ==========================================================================

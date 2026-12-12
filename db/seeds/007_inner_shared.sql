@@ -30,7 +30,7 @@ BEGIN
      WHERE p.slug IN ('about', 'leadership' /* , 'sector' — Sprint 2 */)
        AND s.section_key IN ('faq', 'app-promo', 'sticky-nudge', 'research')
   LOOP
-    v_home := cms.section_id_for('home', v_target.key);
+    v_home := (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('home') AND s.section_key = btrim(v_target.key));
     v_dest := v_target.section_id;
     CONTINUE WHEN v_home IS NULL;
 

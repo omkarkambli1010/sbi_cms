@@ -12,28 +12,196 @@ SET search_path = cms, public;
 
 BEGIN;
 
--- Media ids are not known until the assets are registered, so content below
--- names an image as "@media:<url>" and this resolves it. Dropped on commit.
-CREATE OR REPLACE FUNCTION pg_temp.seed_media(p JSONB) RETURNS JSONB
-LANGUAGE sql AS $$
-  SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(
-           e.key,
-           CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string'
-                THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8)))
-                ELSE e.value END), '{}'::jsonb))
-    FROM jsonb_each(p) AS e;
-$$;
-
-SELECT cms.media_create('/figma/leadership/leader-1.png', 'leader-1.png', 'image/png', '', 'leader-1.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-1-detail.png', 'leader-1-detail.png', 'image/png', '', 'leader-1-detail.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-2.png', 'leader-2.png', 'image/png', '', 'leader-2.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-3.png', 'leader-3.png', 'image/png', '', 'leader-3.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-4.png', 'leader-4.png', 'image/png', '', 'leader-4.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-5.png', 'leader-5.png', 'image/png', '', 'leader-5.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-6.png', 'leader-6.png', 'image/png', '', 'leader-6.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-7-overlay.png', 'leader-7-overlay.png', 'image/png', '', 'leader-7-overlay.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-8.png', 'leader-8.png', 'image/png', '', 'leader-8.png', NULL, NULL, NULL, 'leadership');
-SELECT cms.media_create('/figma/leadership/leader-9-overlay.png', 'leader-9-overlay.png', 'image/png', '', 'leader-9-overlay.png', NULL, NULL, NULL, 'leadership');
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-1.png'), btrim('leader-1.png'), btrim('image/png'), coalesce('', ''),
+    'leader-1.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-1-detail.png'), btrim('leader-1-detail.png'), btrim('image/png'), coalesce('', ''),
+    'leader-1-detail.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-2.png'), btrim('leader-2.png'), btrim('image/png'), coalesce('', ''),
+    'leader-2.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-3.png'), btrim('leader-3.png'), btrim('image/png'), coalesce('', ''),
+    'leader-3.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-4.png'), btrim('leader-4.png'), btrim('image/png'), coalesce('', ''),
+    'leader-4.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-5.png'), btrim('leader-5.png'), btrim('image/png'), coalesce('', ''),
+    'leader-5.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-6.png'), btrim('leader-6.png'), btrim('image/png'), coalesce('', ''),
+    'leader-6.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-7-overlay.png'), btrim('leader-7-overlay.png'), btrim('image/png'), coalesce('', ''),
+    'leader-7-overlay.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-8.png'), btrim('leader-8.png'), btrim('image/png'), coalesce('', ''),
+    'leader-8.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/leadership/leader-9-overlay.png'), btrim('leader-9-overlay.png'), btrim('image/png'), coalesce('', ''),
+    'leader-9-overlay.png', (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('leadership'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
 
 INSERT INTO cms.pages (slug, name, route)
 VALUES ('leadership', 'Leadership', '/leadership')
@@ -54,25 +222,74 @@ SELECT p.id, v.section_key, v.name, v.display_order
 ON CONFLICT (page_id, section_key) DO UPDATE
    SET name = EXCLUDED.name, display_order = EXCLUDED.display_order;
 
-SELECT cms.seo_upsert('leadership', 'Our Leaders | SBI Securities', 'Meet the leaders behind SBI Securities.', ARRAY['SBI Securities leadership', 'board of directors', 'managing team'], 'https://www.sbisecurities.in/leadership', NULL, NULL, NULL, 'index,follow');
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership', 'breadcrumbs') AND collection = 'items';
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Home","href":"/"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Our Leaders"}$j$::jsonb), 2);
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership', 'detail-breadcrumbs') AND collection = 'items';
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'detail-breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Home","href":"/"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'detail-breadcrumbs'), 'items', NULL, pg_temp.seed_media($j${"label":"Our Leaders","href":"/leadership"}$j$::jsonb), 2);
-SELECT cms.content_block_update('leadership', 'leadership-banner', pg_temp.seed_media($j${"heading":"Meet the Leaders Behind SBI Securities."}$j$::jsonb));
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership', 'leadership-tabs') AND collection = 'tabs';
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leadership-tabs'), 'tabs', 'board', pg_temp.seed_media($j${"label":"Board of Directors"}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leadership-tabs'), 'tabs', 'managing', pg_temp.seed_media($j${"label":"Managing Team"}$j$::jsonb), 2);
-DELETE FROM cms.content_items WHERE section_id = cms.section_id_for('leadership', 'leaders') AND collection = 'leaders';
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'ashwini-kumar-tewari', pg_temp.seed_media($j${"slug":"ashwini-kumar-tewari","name":"Shri Ashwini Kumar Tewari","role":"Senior Vice President of Financial Services","groups":["board"],"photo_media":"@media:/figma/leadership/leader-1.png","bio":["Shri Ashwini Kumar Tewari is a career banker and started his career in SBI in the year 1991 as a Probationary Officer and has spent more than three decades with the bank in India and abroad in various assignments.","Presently since 21.11.2023, he is the Managing Director (Corporate Banking and Subsidiaries) of State Bank of India and a Whole Time Director handling the portfolio of Large Corporate and Commercial Credit business of the Bank alongwith Associates & Subsidiaries of the Bank. This includes major non-bank business like Credit cards, Mutual Fund, Life & General Insurance, Capital Markets, Custodial Services etc. and serving on the boards of all these companies.","Prior to this assignment, he was Managing Director (Risk, Compliance and Stressed Assets) since June 2022. There he was focusing on driving Climate Risk Management in the bank and shaping the Stressed Assets Strategy of the bank. Earlier he was the Managing Director, handling International Banking, Information Technology and Non-Bank Subsidiaries of the Bank from January 2021. He was also involved in a big refresh in the technology space in SBI. Prior to becoming Managing Director at SBI, he served as Managing Director and CEO of SBI Cards and Payment Services Ltd where he oversaw key partnerships inked with GPay, PayTM, BPCL etc. and steered the company through the immediate aftermath of the Covid period.","Earlier, he was the Country Head of the US Operations of State Bank of India from April 2017 to July 2020. Prior to that he was the Regional Head and General Manager, East Asia, for SBI, based in Hong Kong.","Over the years, he held other leadership positions at State Bank of India, including, the Deputy General Manager (Operations & Information Systems) International Banking, Head of SBI’s Cash Management, Regional Manager, Branch Head, among others.","An Electrical Engineer by degree, he is a Certified Associate of Indian Institute of Bankers (CAIIB), Certified Financial Planner (CFP) and has done a Certificate Course in Management from XLRI."]}$j$::jsonb), 1);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'virendra-bansal', pg_temp.seed_media($j${"slug":"virendra-bansal","name":"Shri Virendra Bansal","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-2.png"}$j$::jsonb), 2);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'gitika-kapoor', pg_temp.seed_media($j${"slug":"gitika-kapoor","name":"Dr. Gitika Kapoor","role":"Independent Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-3.png"}$j$::jsonb), 3);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'sharad-sharma', pg_temp.seed_media($j${"slug":"sharad-sharma","name":"Shri Sharad Sharma","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-4.png"}$j$::jsonb), 4);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'dp-singh', pg_temp.seed_media($j${"slug":"dp-singh","name":"Shri D.P Singh","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-5.png"}$j$::jsonb), 5);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'manoj-kumar', pg_temp.seed_media($j${"slug":"manoj-kumar","name":"Shri Manoj Kumar","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-6.png"}$j$::jsonb), 6);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'atul-srivastava', pg_temp.seed_media($j${"slug":"atul-srivastava","name":"Shri Atul Srivastava","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-7-overlay.png"}$j$::jsonb), 7);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'baldev-prakash', pg_temp.seed_media($j${"slug":"baldev-prakash","name":"Shri Baldev Prakash","role":"Managing Director & CEO","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-8.png"}$j$::jsonb), 8);
-SELECT cms.content_item_create(cms.section_id_for('leadership', 'leaders'), 'leaders', 'vikas-bhargava', pg_temp.seed_media($j${"slug":"vikas-bhargava","name":"Shri Vikas Bhargava","role":"Chief Financial Officer and Whole-Time Director","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-9-overlay.png"}$j$::jsonb), 9);
+INSERT INTO cms.seo_metadata (
+    page_id, meta_title, meta_description, meta_keywords, canonical_url,
+    og_title, og_description, og_image_media_id, robots
+  )
+  VALUES (
+    (SELECT id FROM cms.pages WHERE slug = btrim('leadership')), coalesce('Our Leaders | SBI Securities', ''), coalesce('Meet the leaders behind SBI Securities.', ''),
+    coalesce((ARRAY['SBI Securities leadership', 'board of directors', 'managing team'])::TEXT[], '{}'), 'https://www.sbisecurities.in/leadership', (NULL)::TEXT, (NULL)::TEXT,
+    (NULL)::BIGINT, coalesce(nullif(btrim('index,follow'), ''), 'index,follow')
+  )
+  ON CONFLICT (page_id) DO UPDATE
+     SET meta_title        = EXCLUDED.meta_title,
+         meta_description  = EXCLUDED.meta_description,
+         meta_keywords     = EXCLUDED.meta_keywords,
+         canonical_url     = EXCLUDED.canonical_url,
+         og_title          = EXCLUDED.og_title,
+         og_description    = EXCLUDED.og_description,
+         og_image_media_id = EXCLUDED.og_image_media_id,
+         robots            = EXCLUDED.robots;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('breadcrumbs')) AND collection = 'items';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Home","href":"/"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Our Leaders"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('detail-breadcrumbs')) AND collection = 'items';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('detail-breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Home","href":"/"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('detail-breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('detail-breadcrumbs')))::BIGINT, btrim('items'), nullif(btrim(coalesce((NULL)::TEXT, '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Our Leaders","href":"/leadership"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('detail-breadcrumbs')))::BIGINT AND collection = btrim('items'))));
+INSERT INTO cms.content_blocks (section_id, data)
+VALUES ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-banner')), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"heading":"Meet the Leaders Behind SBI Securities."}$j$::jsonb) AS e))::JSONB)
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-tabs')) AND collection = 'tabs';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-tabs')))::BIGINT, btrim('tabs'), nullif(btrim(coalesce('board', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Board of Directors"}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-tabs')))::BIGINT AND collection = btrim('tabs'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-tabs')))::BIGINT, btrim('tabs'), nullif(btrim(coalesce('managing', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"label":"Managing Team"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leadership-tabs')))::BIGINT AND collection = btrim('tabs'))));
+DELETE FROM cms.content_items WHERE section_id = (SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')) AND collection = 'leaders';
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('ashwini-kumar-tewari', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"ashwini-kumar-tewari","name":"Shri Ashwini Kumar Tewari","role":"Senior Vice President of Financial Services","groups":["board"],"photo_media":"@media:/figma/leadership/leader-1.png","bio":["Shri Ashwini Kumar Tewari is a career banker and started his career in SBI in the year 1991 as a Probationary Officer and has spent more than three decades with the bank in India and abroad in various assignments.","Presently since 21.11.2023, he is the Managing Director (Corporate Banking and Subsidiaries) of State Bank of India and a Whole Time Director handling the portfolio of Large Corporate and Commercial Credit business of the Bank alongwith Associates & Subsidiaries of the Bank. This includes major non-bank business like Credit cards, Mutual Fund, Life & General Insurance, Capital Markets, Custodial Services etc. and serving on the boards of all these companies.","Prior to this assignment, he was Managing Director (Risk, Compliance and Stressed Assets) since June 2022. There he was focusing on driving Climate Risk Management in the bank and shaping the Stressed Assets Strategy of the bank. Earlier he was the Managing Director, handling International Banking, Information Technology and Non-Bank Subsidiaries of the Bank from January 2021. He was also involved in a big refresh in the technology space in SBI. Prior to becoming Managing Director at SBI, he served as Managing Director and CEO of SBI Cards and Payment Services Ltd where he oversaw key partnerships inked with GPay, PayTM, BPCL etc. and steered the company through the immediate aftermath of the Covid period.","Earlier, he was the Country Head of the US Operations of State Bank of India from April 2017 to July 2020. Prior to that he was the Regional Head and General Manager, East Asia, for SBI, based in Hong Kong.","Over the years, he held other leadership positions at State Bank of India, including, the Deputy General Manager (Operations & Information Systems) International Banking, Head of SBI’s Cash Management, Regional Manager, Branch Head, among others.","An Electrical Engineer by degree, he is a Certified Associate of Indian Institute of Bankers (CAIIB), Certified Financial Planner (CFP) and has done a Certificate Course in Management from XLRI."]}$j$::jsonb) AS e))::JSONB,
+        coalesce(1, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('virendra-bansal', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"virendra-bansal","name":"Shri Virendra Bansal","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-2.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(2, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('gitika-kapoor', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"gitika-kapoor","name":"Dr. Gitika Kapoor","role":"Independent Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-3.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(3, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('sharad-sharma', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"sharad-sharma","name":"Shri Sharad Sharma","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-4.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(4, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('dp-singh', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"dp-singh","name":"Shri D.P Singh","role":"Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-5.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(5, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('manoj-kumar', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"manoj-kumar","name":"Shri Manoj Kumar","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-6.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(6, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('atul-srivastava', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"atul-srivastava","name":"Shri Atul Srivastava","role":"Nominee Director","groups":["board"],"photo_media":"@media:/figma/leadership/leader-7-overlay.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(7, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('baldev-prakash', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"baldev-prakash","name":"Shri Baldev Prakash","role":"Managing Director & CEO","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-8.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(8, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
+INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES (((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT, btrim('leaders'), nullif(btrim(coalesce('vikas-bhargava', '')), ''), ((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) ELSE e.value END), '{}'::jsonb)) FROM jsonb_each($j${"slug":"vikas-bhargava","name":"Shri Vikas Bhargava","role":"Chief Financial Officer and Whole-Time Director","groups":["board","managing"],"photo_media":"@media:/figma/leadership/leader-9-overlay.png"}$j$::jsonb) AS e))::JSONB,
+        coalesce(9, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = ((SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id WHERE p.slug = btrim('leadership') AND s.section_key = btrim('leaders')))::BIGINT AND collection = btrim('leaders'))));
 COMMIT;

@@ -33,9 +33,6 @@ BEGIN
 END;
 $$;
 
-COMMENT ON FUNCTION cms.touch_updated_at() IS
-  'Row-level BEFORE UPDATE trigger: stamps updated_at so the application never has to.';
-
 -- ---------------------------------------------------------------------------
 -- admin_users — who may sign in to the dashboard
 -- ---------------------------------------------------------------------------

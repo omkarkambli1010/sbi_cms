@@ -8,7 +8,7 @@ BEGIN
     CREATE ROLE sbi_cms LOGIN PASSWORD 'REPLACE_WITH_OWNER_PASSWORD';
   END IF;
 
-  -- Used by the running backend: may call cms.* functions, touches no table.
+  -- Used by the running backend: reads and writes the cms tables with plain SQL (see db/grant-api-role.sql).
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sbi_cms_api') THEN
     CREATE ROLE sbi_cms_api LOGIN PASSWORD 'REPLACE_WITH_API_PASSWORD'
       NOSUPERUSER NOCREATEDB NOCREATEROLE;

@@ -23,40 +23,221 @@ BEGIN;
 -- Uploading a replacement through the dashboard writes a new file and repoints
 -- the row; nothing here assumes the CMS owns the bytes.
 -- ---------------------------------------------------------------------------
-SELECT cms.media_create('/figma/header/logo-main.svg', 'logo-main.svg', 'image/svg+xml',
-                        'SBI Securities', 'Header logo', NULL, 175, 42, 'brand');
-SELECT cms.media_create('/figma/footer/logo-a.svg', 'logo-a.svg', 'image/svg+xml',
-                        'SBI Securities', 'Footer logo', NULL, 147, 35, 'brand');
-SELECT cms.media_create('/figma/hero/mockup.png', 'mockup.png', 'image/png',
-                        '', 'Hero phone mockup', NULL, 414, 560, 'hero');
-SELECT cms.media_create('/figma/hero/star.svg', 'star.svg', 'image/svg+xml',
-                        '', 'Rating star', NULL, 26, 26, 'hero');
-SELECT cms.media_create('/figma/hero/backed-by-sbi.png', 'backed-by-sbi.png', 'image/png',
-                        'Backed by SBI', 'Backed by SBI lockup', NULL, 94, 28, 'hero');
-SELECT cms.media_create('/figma/footer/social-1.svg', 'social-1.svg', 'image/svg+xml',
-                        'Instagram', NULL, NULL, 24, 24, 'social');
-SELECT cms.media_create('/figma/footer/social-2.svg', 'social-2.svg', 'image/svg+xml',
-                        'X', NULL, NULL, 24, 24, 'social');
-SELECT cms.media_create('/figma/footer/social-3.svg', 'social-3.svg', 'image/svg+xml',
-                        'Facebook', NULL, NULL, 24, 24, 'social');
-SELECT cms.media_create('/figma/footer/social-4.svg', 'social-4.svg', 'image/svg+xml',
-                        'LinkedIn', NULL, NULL, 24, 24, 'social');
-SELECT cms.media_create('/figma/footer/social-5.svg', 'social-5.svg', 'image/svg+xml',
-                        'YouTube', NULL, NULL, 24, 24, 'social');
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/header/logo-main.svg'), btrim('logo-main.svg'), btrim('image/svg+xml'), coalesce('SBI Securities', ''),
+    'Header logo', (NULL)::BIGINT, 175, 42, coalesce(nullif(btrim('brand'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/logo-a.svg'), btrim('logo-a.svg'), btrim('image/svg+xml'), coalesce('SBI Securities', ''),
+    'Footer logo', (NULL)::BIGINT, 147, 35, coalesce(nullif(btrim('brand'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/hero/mockup.png'), btrim('mockup.png'), btrim('image/png'), coalesce('', ''),
+    'Hero phone mockup', (NULL)::BIGINT, 414, 560, coalesce(nullif(btrim('hero'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/hero/star.svg'), btrim('star.svg'), btrim('image/svg+xml'), coalesce('', ''),
+    'Rating star', (NULL)::BIGINT, 26, 26, coalesce(nullif(btrim('hero'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/hero/backed-by-sbi.png'), btrim('backed-by-sbi.png'), btrim('image/png'), coalesce('Backed by SBI', ''),
+    'Backed by SBI lockup', (NULL)::BIGINT, 94, 28, coalesce(nullif(btrim('hero'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/social-1.svg'), btrim('social-1.svg'), btrim('image/svg+xml'), coalesce('Instagram', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, 24, 24, coalesce(nullif(btrim('social'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/social-2.svg'), btrim('social-2.svg'), btrim('image/svg+xml'), coalesce('X', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, 24, 24, coalesce(nullif(btrim('social'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/social-3.svg'), btrim('social-3.svg'), btrim('image/svg+xml'), coalesce('Facebook', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, 24, 24, coalesce(nullif(btrim('social'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/social-4.svg'), btrim('social-4.svg'), btrim('image/svg+xml'), coalesce('LinkedIn', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, 24, 24, coalesce(nullif(btrim('social'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
+INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    btrim('/figma/footer/social-5.svg'), btrim('social-5.svg'), btrim('image/svg+xml'), coalesce('YouTube', ''),
+    (NULL)::TEXT, (NULL)::BIGINT, 24, 24, coalesce(nullif(btrim('social'), ''), 'general'),
+    (NULL)::BIGINT
+  )
+  
+  
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;
 
 -- ---------------------------------------------------------------------------
 -- site settings (BRAND + SEARCH_PLACEHOLDER)
 -- ---------------------------------------------------------------------------
-SELECT cms.site_settings_update(
-  'SBI Securities',
-  'SBICAP Securities Limited',
-  'Marathon Futurex, B-wing, 12th Floor, Lower Parel East, Mumbai – 400013',
-  '022 6854 5555 / 022 4001 4155',
-  'helpdesk@sbicapsec.com',
-  'Search for Stocks, F&O, MF and More',
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/header/logo-main.svg'),
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/footer/logo-a.svg')
-);
+INSERT INTO cms.site_settings (
+    id, brand_name, legal_name, address, phone, email, search_placeholder,
+    logo_media_id, footer_logo_media_id, connect_label, stocks_heading
+  )
+  VALUES (
+    TRUE, btrim('SBI Securities'), btrim('SBICAP Securities Limited'), coalesce('Marathon Futurex, B-wing, 12th Floor, Lower Parel East, Mumbai – 400013', ''),
+    coalesce('022 6854 5555 / 022 4001 4155', ''), coalesce('helpdesk@sbicapsec.com', ''), coalesce('Search for Stocks, F&O, MF and More', ''),
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/header/logo-main.svg'))::BIGINT, ((SELECT id FROM cms.media_assets WHERE url = '/figma/footer/logo-a.svg'))::BIGINT,
+    coalesce((NULL)::TEXT, ''), coalesce((NULL)::TEXT, '')
+  )
+  ON CONFLICT (id) DO UPDATE
+     SET brand_name           = EXCLUDED.brand_name,
+         legal_name           = EXCLUDED.legal_name,
+         address              = EXCLUDED.address,
+         phone                = EXCLUDED.phone,
+         email                = EXCLUDED.email,
+         search_placeholder   = EXCLUDED.search_placeholder,
+         logo_media_id        = EXCLUDED.logo_media_id,
+         footer_logo_media_id = EXCLUDED.footer_logo_media_id,
+         connect_label        = EXCLUDED.connect_label,
+         stocks_heading       = EXCLUDED.stocks_heading;
 
 -- ---------------------------------------------------------------------------
 -- page + sections
@@ -97,18 +278,25 @@ ON CONFLICT (page_id, section_key) DO UPDATE
 -- ---------------------------------------------------------------------------
 -- SEO — taken from the marketing site's existing route metadata
 -- ---------------------------------------------------------------------------
-SELECT cms.seo_upsert(
-  'home',
-  'Online Trading and Investment Services | SBI Securities',
-  'Open a free Demat account with SBI Securities. Trade equity, IPOs, derivatives, mutual funds and more, backed by the trust of SBI.',
-  ARRAY['demat account', 'online trading', 'share market', 'IPO', 'mutual funds',
-        'SBI Securities', 'stock broker india'],
-  'https://www.sbisecurities.in/',
-  NULL,
-  NULL,
-  (SELECT id FROM cms.media_assets WHERE url = '/figma/hero/backed-by-sbi.png'),
-  'index,follow'
-);
+INSERT INTO cms.seo_metadata (
+    page_id, meta_title, meta_description, meta_keywords, canonical_url,
+    og_title, og_description, og_image_media_id, robots
+  )
+  VALUES (
+    (SELECT id FROM cms.pages WHERE slug = btrim('home')), coalesce('Online Trading and Investment Services | SBI Securities', ''), coalesce('Open a free Demat account with SBI Securities. Trade equity, IPOs, derivatives, mutual funds and more, backed by the trust of SBI.', ''),
+    coalesce((ARRAY['demat account', 'online trading', 'share market', 'IPO', 'mutual funds',
+        'SBI Securities', 'stock broker india'])::TEXT[], '{}'), 'https://www.sbisecurities.in/', (NULL)::TEXT, (NULL)::TEXT,
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/hero/backed-by-sbi.png'))::BIGINT, coalesce(nullif(btrim('index,follow'), ''), 'index,follow')
+  )
+  ON CONFLICT (page_id) DO UPDATE
+     SET meta_title        = EXCLUDED.meta_title,
+         meta_description  = EXCLUDED.meta_description,
+         meta_keywords     = EXCLUDED.meta_keywords,
+         canonical_url     = EXCLUDED.canonical_url,
+         og_title          = EXCLUDED.og_title,
+         og_description    = EXCLUDED.og_description,
+         og_image_media_id = EXCLUDED.og_image_media_id,
+         robots            = EXCLUDED.robots;
 
 -- ---------------------------------------------------------------------------
 -- navigation menus

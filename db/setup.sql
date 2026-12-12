@@ -33,9 +33,8 @@ END
 $$;
 
 -- API role ----------------------------------------------------------------------
--- Used only by cms-backend. It can EXECUTE the cms.* stored routines and do
--- nothing else: no table access at all. Migration 016 makes the routines run
--- with their owner's rights so that is enough. Pass its password separately:
+-- Used only by cms-backend, which runs plain SQL: it needs table access, granted
+-- by db/grant-api-role.sql after the migrations. Pass its password separately:
 --
 --   psql ... -v app_password='...' -v api_password='...' -f db/setup.sql
 \if :{?api_password}

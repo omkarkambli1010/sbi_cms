@@ -25,7 +25,7 @@
 -- database password for anyone who clones it.
 --
 -- After this, nothing else is done by hand. `npm run db:migrate` creates all
--- 35 tables and 229 stored functions, and `npm run db:seed` fills them.
+-- 35 tables (plus the public payload functions), and `npm run db:seed` fills them.
 -- ============================================================================
 
 -- Role ----------------------------------------------------------------------
@@ -43,8 +43,8 @@ END
 $bootstrap$;
 
 -- API role ------------------------------------------------------------------
--- Used only by cms-backend: it may EXECUTE the cms.* routines and touch no
--- table. Use a different password from the one above, and put it in
+-- Used only by cms-backend: plain SQL on the cms tables (grants are in
+-- db/grant-api-role.sql). Use a different password from the one above, and put it in
 -- cms-backend/.env as DATABASE_URL.
 DO $api$
 BEGIN

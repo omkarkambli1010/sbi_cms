@@ -1,3 +1,7 @@
+-- Stored routines were removed from this migration: the backend now runs plain
+-- parameterised SQL (backend: internal/db/queries.go). The public page/site
+-- payload builders are the exception and live in 025_public_payload_functions.sql.
+
 -- ============================================================================
 -- 024_hide_pricing_sticky.sql — Pricing and Sticky Nudge leave the CMS.
 --
@@ -12,9 +16,3 @@
 -- ============================================================================
 
 SET search_path = cms, public;
-
-CREATE OR REPLACE FUNCTION cms.section_in_cms(p_section_key TEXT)
-RETURNS BOOLEAN
-LANGUAGE sql
-IMMUTABLE
-AS $$ SELECT p_section_key NOT IN ('market-pulse', 'ipos', 'pricing', 'sticky-nudge'); $$;
