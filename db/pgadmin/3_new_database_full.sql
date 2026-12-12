@@ -4114,7 +4114,7 @@ VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-
         (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
           WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (NULL)::BIGINT)) RETURNING id INTO v_group;
   INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
-VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('About us'), coalesce(nullif(btrim('/about-us'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+VALUES ((SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')), (v_group)::BIGINT, btrim('About us'), coalesce(nullif(btrim('/about'), ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
         (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
           WHERE menu_id = (SELECT id FROM cms.navigation_menus WHERE menu_key = btrim('footer-col-4')) AND parent_id IS NOT DISTINCT FROM (v_group)::BIGINT));
   INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
