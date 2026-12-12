@@ -24,10 +24,7 @@ export default function LoginForm() {
     setBusy(true);
 
     try {
-      /* TEMPORARY: sign-in is skipped and the form goes straight to the
-         dashboard. The session comes from cms-backend's CMS_DEV_BYPASS_AUTH.
-         Restore the call below (and turn the bypass off) before release. */
-      // await api.post("/api/auth/login", { username, password });
+      await api.post("/api/auth/login", { username, password });
 
       /* refresh() as well as push(): the dashboard layout reads the session
          on the server, so the cache for it has to be thrown away or the
