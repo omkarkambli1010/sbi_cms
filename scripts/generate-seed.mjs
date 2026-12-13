@@ -77,9 +77,9 @@ function lit(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
 }
 
-function arr(values) {
-  if (!values || values.length === 0) return "'{}'";
-  return `ARRAY[${values.map(lit).join(", ")}]`;
+function textArray(values) {
+  const sql = !values || values.length === 0 ? "'{}'" : `ARRAY[${values.map(lit).join(", ")}]`;
+  return `coalesce((${sql})::TEXT[], '{}')`;
 }
 
 /** `(SELECT id FROM cms.media_assets WHERE url = '…')`, or NULL. */
@@ -89,7 +89,10 @@ function media(url) {
 }
 
 function section(key) {
-  return `cms.section_id_for('home', ${lit(key)})`;
+  return (
+    "(SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id " +
+    `WHERE p.slug = btrim('home') AND s.section_key = btrim(${lit(key)}))`
+  );
 }
 
 /** A date the site prints as "28 July 2026" becomes a DATE the database sorts. */
@@ -111,6 +114,7 @@ function slugify(text) {
 
 /** FooterLinkGroup.tsx — reproduced so seeded hrefs equal rendered hrefs. */
 const FOOTER_ROUTES = {
+  "About us": "/about",
   "54EC Bonds": "/cgs-bond",
   "SBI Realty": "/sso-realty",
   Blogs: "/blogs",
@@ -255,9 +259,9 @@ const MEDIA = [
   ["/figma/offerings/mobile/home-loan.svg", "svg", "", "offerings"],
   ["/figma/offerings/mobile/education-loan.svg", "svg", "", "offerings"],
   ["/figma/offerings/mobile/car-loan.svg", "svg", "", "offerings"],
-  ["/figma/offerings/life-insurance.png", "png", "", "offerings"],
-  ["/figma/offerings/health-insurance.png", "png", "", "offerings"],
-  ["/figma/offerings/term-insurance.png", "png", "", "offerings"],
+  ["/figma/offerings/life-insurance.svg", "svg", "", "offerings"],
+  ["/figma/offerings/health-insurance.svg", "svg", "", "offerings"],
+  ["/figma/offerings/term-insurance.svg", "svg", "", "offerings"],
   ["/figma/purpose/retirement.png", "png", "", "purpose"],
   ["/figma/purpose/wealth.png", "png", "", "purpose"],
   ["/figma/purpose/education.png", "png", "", "purpose"],
@@ -283,6 +287,361 @@ const MEDIA = [
 ];
 
 const MIME = { svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", webp: "image/webp" };
+
+/* --- statements ----------------------------------------------------------- */
+
+/*
+ * The seed is plain SQL: it has to run on a database with no stored routines.
+ * Each function below is one INSERT/UPDATE shape, and is the only place that
+ * shape is written down.
+ */
+
+/** A text argument. A quoted value with a quote inside it is cast explicitly. */
+function text(value) {
+  if (value === null || value === undefined) return "(NULL)::TEXT";
+  const sql = lit(value);
+  return String(value).includes("'") ? `(${sql})::TEXT` : sql;
+}
+
+/** Required columns are trimmed; optional ones fall back to empty. */
+const req = (value) => `btrim(${text(value)})`;
+const opt = (value) => `coalesce(${text(value)}, '')`;
+
+/** Columns where an empty string means "not set". */
+const blankToNull = (value) => `nullif(btrim(coalesce(${text(value)}, '')), '')`;
+
+const id = (subquery) => (subquery === "NULL" ? "(NULL)::BIGINT" : `(${subquery})::BIGINT`);
+
+/** `display_order`: the given position, else one past the current last row. */
+const nextOrder = (order, table, where) =>
+  `coalesce(${order},
+             (SELECT coalesce(max(display_order), 0) + 1
+                FROM cms.${table} WHERE ${where}))`;
+
+/** The same, for statements indented one level further. */
+const nextOrderDeep = (order, table, where) =>
+  `coalesce(${order},
+                   (SELECT coalesce(max(display_order), 0) + 1
+                      FROM cms.${table} WHERE ${where}))`;
+
+function mediaCreate(url, file, mime, alt, folder) {
+  return `INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    ${req(url)}, ${req(file)}, ${req(mime)}, ${opt(alt)},
+    (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(${req(folder)}, ''), 'general'),
+    (NULL)::BIGINT
+  )
+${"  "}
+${"  "}
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;`;
+}
+
+function siteSettingsUpdate(brand, searchPlaceholder, logo, footerLogo) {
+  return `INSERT INTO cms.site_settings (
+    id, brand_name, legal_name, address, phone, email, search_placeholder,
+    logo_media_id, footer_logo_media_id, connect_label, stocks_heading
+  )
+  VALUES (
+    TRUE, ${req(brand.name)}, ${req(brand.legalName)}, ${opt(brand.address)},
+    ${opt(brand.phone)}, ${opt(brand.email)}, ${opt(searchPlaceholder)},
+    ${id(logo)}, ${id(footerLogo)},
+    ${opt(null)}, ${opt(null)}
+  )
+  ON CONFLICT (id) DO UPDATE
+     SET brand_name           = EXCLUDED.brand_name,
+         legal_name           = EXCLUDED.legal_name,
+         address              = EXCLUDED.address,
+         phone                = EXCLUDED.phone,
+         email                = EXCLUDED.email,
+         search_placeholder   = EXCLUDED.search_placeholder,
+         logo_media_id        = EXCLUDED.logo_media_id,
+         footer_logo_media_id = EXCLUDED.footer_logo_media_id,
+         connect_label        = EXCLUDED.connect_label,
+         stocks_heading       = EXCLUDED.stocks_heading;`;
+}
+
+/** `parent` is "NULL" for a column heading, else the variable holding its id. */
+function navItemCreate(menuKey, label, href, parent) {
+  const menu = `(SELECT id FROM cms.navigation_menus WHERE menu_key = ${req(menuKey)})`;
+  return `INSERT INTO cms.navigation_items (menu_id, parent_id, label, href, icon_media_id, opens_in_new_tab, display_order)
+VALUES (${menu}, ${id(parent)}, ${req(label)}, coalesce(nullif(${req(href)}, ''), '#'), (NULL)::BIGINT, coalesce(FALSE, FALSE),
+        (SELECT coalesce(max(display_order), 0) + 1 FROM cms.navigation_items
+          WHERE menu_id = ${menu} AND parent_id IS NOT DISTINCT FROM ${id(parent)}))`;
+}
+
+function sectionBlockUpdate(b) {
+  const columns = [
+    "eyebrow", "title", "title_lines", "subtitle", "subtitle_mobile", "description",
+    "title_break_after", "subtitle_break_after", "align", "tone",
+    "cta_label", "cta_label_mobile", "cta_href", "cta_visible",
+    "secondary_cta_label", "secondary_cta_href", "secondary_cta_visible",
+    "arrow_href", "arrow_label",
+    "image_media_id", "image_mobile_media_id",
+    "background_media_id", "background_mobile_media_id", "background_color",
+  ];
+  return `INSERT INTO cms.section_blocks (
+    section_id, eyebrow, title, title_lines, subtitle, subtitle_mobile, description,
+    title_break_after, subtitle_break_after, align, tone,
+    cta_label, cta_label_mobile, cta_href, cta_visible,
+    secondary_cta_label, secondary_cta_href, secondary_cta_visible,
+    arrow_href, arrow_label,
+    image_media_id, image_mobile_media_id,
+    background_media_id, background_mobile_media_id, background_color
+  )
+  VALUES (
+    (SELECT ${section(b.key)}), ${opt("")}, ${opt(b.title ?? "")},
+    coalesce(('{}')::TEXT[], '{}'), ${opt(b.subtitle ?? "")},
+    ${opt(b.subtitleMobile ?? "")}, ${opt("")},
+    ${b.titleBreakAfter ?? "(NULL)::INTEGER"}, ${b.subtitleBreakAfter ?? "(NULL)::INTEGER"},
+    coalesce(nullif(btrim('start'), ''), 'start'),
+    coalesce(nullif(btrim('light'), ''), 'light'),
+    ${opt(b.ctaLabel ?? "")}, ${opt("")},
+    ${blankToNull(b.ctaHref || null)}, coalesce(TRUE, TRUE),
+    ${opt("")},
+    ${blankToNull(null)},
+    coalesce(FALSE, FALSE),
+    ${blankToNull(b.arrowHref || null)}, ${opt(b.arrowLabel ?? "")},
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    (NULL)::BIGINT, (NULL)::BIGINT,
+    coalesce(btrim(''), '')
+  )
+  ON CONFLICT (section_id) DO UPDATE SET
+${columns.map((c) => `    ${c.padEnd(26)} = EXCLUDED.${c}`).join(",\n")};`;
+}
+
+function tickerCreate(sectionKey, t, order) {
+  const sec = id(section(sectionKey));
+  return `INSERT INTO cms.ticker_items (section_id, name, price, change, direction, display_order)
+  VALUES (
+    ${sec}, ${req(t.name)}, ${opt(t.price)}, ${opt(t.change)},
+    coalesce(nullif(${req(t.direction)}, ''), 'up'),
+    ${nextOrder(order, "ticker_items", `section_id = ${sec}`)}
+  );`;
+}
+
+function bentoCardCreate(sectionKey, key, lines, lev, art, art2, order) {
+  const sec = id(section(sectionKey));
+  return `INSERT INTO cms.bento_cards (
+    section_id, card_key, title_lines, href,
+    leverage_upto, leverage_value, leverage_label,
+    art_media_id, art_secondary_media_id, display_order
+  )
+  VALUES (
+    ${sec}, ${req(key)}, ${textArray(lines)},
+    ${blankToNull(null)},
+    ${blankToNull(lev?.upto ?? null)},
+    ${blankToNull(lev?.value ?? null)},
+    ${blankToNull(lev?.label ?? null)},
+    ${id(art)}, ${id(art2)},
+    ${nextOrder(order, "bento_cards", `section_id = ${sec}`)}
+  );`;
+}
+
+function statCreate(sectionKey, stat, ownerKey, order) {
+  const sec = id(section(sectionKey));
+  return `INSERT INTO cms.stat_items (
+    section_id, owner_key, value, label, label_lines, description, icon_media_id, display_order
+  )
+  VALUES (
+    ${sec}, coalesce(nullif(${req(ownerKey)}, ''), 'default'),
+    ${req(stat.value)}, ${opt(stat.label.join(" "))}, ${textArray(stat.label)},
+    ${opt("")}, (NULL)::BIGINT,
+    ${nextOrder(order, "stat_items", `section_id = ${sec}`)}
+  );`;
+}
+
+function tabCreate(sectionKey, label, durationMs, easing, order) {
+  const sec = id(section(sectionKey));
+  return `INSERT INTO cms.section_tabs (
+    section_id, tab_key, label, transition_duration_ms, transition_easing, display_order
+  )
+  VALUES (
+    ${sec}, ${req(slugify(label))}, ${req(label)},
+    ${durationMs ?? "(NULL)::INTEGER"}, ${blankToNull(easing)},
+    ${""}
+    ${""}
+    ${nextOrder(order, "section_tabs", `section_id = ${sec}`)}
+  ) RETURNING id INTO v_tab;`;
+}
+
+function ipoCreate(ipo, order) {
+  return `INSERT INTO cms.ipo_items (
+    tab_id, name, status, date_range, price_band, issue_size,
+    min_investment, min_investment_unit, listing_note, listing_date,
+    closing_note, closing_date, apply_label, know_more_label,
+    apply_href, know_more_href, display_order
+  )
+  VALUES (
+    (v_tab)::BIGINT, ${req(ipo.name)}, ${opt(ipo.status)}, ${opt(ipo.dateRange)},
+    ${opt(ipo.priceBand)}, ${opt(ipo.issueSize)},
+    ${opt(ipo.minInvestment)}, ${opt(ipo.minInvestmentUnit)},
+    ${opt(ipo.listingNote)}, ${opt(ipo.listingDate)},
+    ${opt(ipo.closingNote)}, ${opt(ipo.closingDate)},
+    coalesce(nullif(btrim('Apply'), ''), 'Apply'),
+    coalesce(nullif(btrim('Know More'), ''), 'Know More'),
+    ${blankToNull(null)},
+    ${blankToNull(null)},
+    ${nextOrder(order, "ipo_items", "tab_id = (v_tab)::BIGINT")}
+  );`;
+}
+
+function offeringCreate(card, order) {
+  return `INSERT INTO cms.offering_cards (
+    tab_id, slug, title, lede, highlight_lead, highlight,
+    cta_label, cta_label_mobile, cta_href, mobile_order,
+    art_media_id, art_mobile_media_id, display_order, cta_new_tab
+  )
+  VALUES (
+    (v_tab)::BIGINT, ${req(card.slug)}, ${req(card.title)}, ${opt(card.lede)},
+    ${opt(card.highlightLead ?? "")}, ${opt(card.highlight)},
+    ${opt(card.cta)}, ${opt(card.ctaMobile)},
+    ${blankToNull(null)}, coalesce(${card.mobileOrder}, 0),
+    ${id(media(card.art))}, ${id(media(card.artMobile ?? null))},
+    ${nextOrder(order, "offering_cards", "tab_id = (v_tab)::BIGINT")},
+    coalesce(FALSE, FALSE)
+  );`;
+}
+
+function purposeCardCreate(sectionKey, card, art, order) {
+  const sec = id(section(sectionKey));
+  return `INSERT INTO cms.purpose_cards (section_id, slug, title, lede, cta_label, cta_href, art_media_id, display_order, cta_new_tab)
+  VALUES (
+    ${sec}, ${req(card.slug)}, ${req(card.title)}, ${opt(card.lede)},
+    ${opt(card.cta)}, ${blankToNull(null)}, ${id(art)},
+    ${nextOrder(order, "purpose_cards", `section_id = ${sec}`)},
+    coalesce(FALSE, FALSE)
+  ) RETURNING id INTO v_card;`;
+}
+
+/** Card points and plan features: a line of text under a parent row. */
+function lineCreate(table, parentColumn, parent, value, order) {
+  return `INSERT INTO cms.${table} (${parentColumn}, text, display_order)
+  VALUES ((${parent})::BIGINT, ${req(value)},
+          ${nextOrderDeep(order, table, `${parentColumn} = (${parent})::BIGINT`)});`;
+}
+
+function platformStepCreate(step, order) {
+  return `INSERT INTO cms.platform_steps (tab_id, title, body, display_order)
+  VALUES ((v_tab)::BIGINT, ${req(step.title)}, ${opt(step.body)},
+          ${nextOrderDeep(order, "platform_steps", "tab_id = (v_tab)::BIGINT")});`;
+}
+
+function platformPanelCreate(art, stepIndex, order) {
+  return `INSERT INTO cms.platform_panels (tab_id, media_id, step_index, display_order)
+  VALUES ((v_tab)::BIGINT, ${id(art)}, coalesce(${stepIndex}, 0),
+          coalesce(${order}, coalesce(${stepIndex}, 0) + 1))
+  ON CONFLICT (tab_id, step_index) DO UPDATE
+     SET media_id = EXCLUDED.media_id, display_order = EXCLUDED.display_order;`;
+}
+
+function researchCreate(report, cover, order) {
+  return `INSERT INTO cms.research_reports (tab_id, title, kind, published_on, href, cover_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, ${req(report.title)}, ${opt(report.kind)},
+          coalesce((${text(isoDate(report.date))})::DATE, (now() AT TIME ZONE 'Asia/Kolkata')::DATE),
+          ${blankToNull(null)}, ${id(cover)},
+          ${nextOrderDeep(order, "research_reports", "tab_id = (v_tab)::BIGINT")});`;
+}
+
+/** Only one item may lead, so any current lead is cleared first. */
+function newsCreate(sectionKey, item, isLead, image, order) {
+  const sec = id(section(sectionKey));
+  const flag = lit(isLead);
+  return `UPDATE cms.news_items SET is_lead = FALSE WHERE section_id = ${sec} AND is_lead AND coalesce(${flag}, FALSE);
+INSERT INTO cms.news_items (section_id, title, published_label, href, is_lead, image_media_id, display_order)
+VALUES (${sec}, ${req(item.title)}, ${opt(item.timestamp)}, ${blankToNull(null)}, coalesce(${flag}, FALSE), ${id(image)},
+        coalesce(${order}, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.news_items WHERE section_id = ${sec})));`;
+}
+
+function lessonCreate(lesson, thumbnail, order) {
+  return `INSERT INTO cms.lessons (tab_id, title, duration, published_on, href, thumbnail_media_id, display_order)
+  VALUES ((v_tab)::BIGINT, ${req(lesson.title)}, ${opt(lesson.duration)}, (${text(isoDate(lesson.date))})::DATE,
+          ${blankToNull(null)}, ${id(thumbnail)},
+          ${nextOrderDeep(order, "lessons", "tab_id = (v_tab)::BIGINT")});`;
+}
+
+function testimonialCreate(sectionKey, t, order) {
+  const sec = id(section(sectionKey));
+  return `INSERT INTO cms.testimonials (section_id, quote, author, display_order)
+  VALUES (${sec}, ${req(t.quote)}, ${opt(t.author)},
+          ${nextOrderDeep(order, "testimonials", `section_id = ${sec}`)});`;
+}
+
+function planCreate(sectionKey, plan, icon, order) {
+  const sec = id(section(sectionKey));
+  return `INSERT INTO cms.pricing_plans (section_id, name, price, price_note, accent, cta_label, cta_href, icon_media_id, display_order)
+  VALUES (${sec}, ${req(plan.name)}, ${opt(plan.price)}, ${opt(plan.priceNote ?? "")},
+          coalesce(nullif(${req(plan.accent)}, ''), 'suvidha'), ${opt("")},
+          ${blankToNull(null)}, ${id(icon)},
+          ${nextOrderDeep(order, "pricing_plans", `section_id = ${sec}`)}) RETURNING id INTO v_plan;`;
+}
+
+function faqCreate(sectionKey, faq, order) {
+  const sec = id(section(sectionKey));
+  return `INSERT INTO cms.faq_items (section_id, question, answer, display_order)
+  VALUES (${sec}, ${req(faq.question)}, ${opt(faq.answer)},
+          ${nextOrderDeep(order, "faq_items", `section_id = ${sec}`)});`;
+}
+
+function bannerCreate(sectionKey, promo, href, image, order) {
+  const sec = id(section(sectionKey));
+  return `INSERT INTO cms.promo_banners (
+    section_id, title, description, cta_label, cta_href,
+    image_media_id, image_mobile_media_id, starts_at, ends_at, display_order
+  )
+  VALUES (${sec}, ${req(promo.title)}, ${opt(promo.body)},
+          ${opt(promo.cta)}, ${blankToNull(href)},
+          ${id(image)}, (NULL)::BIGINT, (NULL)::TIMESTAMPTZ, (NULL)::TIMESTAMPTZ,
+          ${nextOrderDeep(order, "promo_banners", `section_id = ${sec}`)});`;
+}
+
+function stickyNudgeUpdate(sectionKey, nudge) {
+  return `INSERT INTO cms.sticky_nudge (section_id, title, mobile_placeholder, name_placeholder, cta_label, cta_href)
+  VALUES ((SELECT ${section(sectionKey)}), ${opt(nudge.title)}, ${opt(nudge.mobilePlaceholder)},
+          ${opt(nudge.namePlaceholder)}, ${opt(nudge.cta)},
+          ${blankToNull(null)})
+  ON CONFLICT (section_id) DO UPDATE SET
+    title              = EXCLUDED.title,
+    mobile_placeholder = EXCLUDED.mobile_placeholder,
+    name_placeholder   = EXCLUDED.name_placeholder,
+    cta_label          = EXCLUDED.cta_label,
+    cta_href           = EXCLUDED.cta_href;`;
+}
+
+/** `display_order` for the footer lists, which have no parent row. */
+const nextFooterOrder = (order, table) =>
+  `coalesce(${order}, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.${table}))`;
+
+function legalCreate(key, name, body, order) {
+  return `INSERT INTO cms.legal_content (content_key, name, body, display_order)
+  VALUES (${req(key)}, ${req(name)}, ${opt(body)},
+          ${nextFooterOrder(order, "legal_content")})
+  ON CONFLICT (content_key) DO UPDATE
+     SET name = EXCLUDED.name, body = EXCLUDED.body, display_order = EXCLUDED.display_order;`;
+}
+
+function stockLetterCreate(letter, href, order) {
+  return `INSERT INTO cms.stock_index_letters (letter, href, display_order)
+  VALUES (${req(letter)}, ${opt(href)},
+          ${nextFooterOrder(order, "stock_index_letters")})
+  ON CONFLICT (letter) DO UPDATE
+     SET href = EXCLUDED.href, display_order = EXCLUDED.display_order;`;
+}
+
+function stockLinkCreate(label, href, order) {
+  return `INSERT INTO cms.stock_links (label, href, display_order)
+  VALUES (${req(label)}, ${opt(href)},
+          ${nextFooterOrder(order, "stock_links")});`;
+}
 
 /* --- emit ----------------------------------------------------------------- */
 
@@ -319,26 +678,18 @@ function build(C) {
   /* media ------------------------------------------------------------------ */
   heading("media — artwork the dashboard can swap; glyphs stay in the components");
   for (const [url, ext, alt, folder] of MEDIA) {
-    const file = url.split("/").pop();
-    w(
-      `SELECT cms.media_create(${lit(url)}, ${lit(file)}, ${lit(MIME[ext])}, ` +
-        `${lit(alt)}, NULL, NULL, NULL, NULL, ${lit(folder)});`,
-    );
+    w(mediaCreate(url, url.split("/").pop(), MIME[ext], alt, folder));
   }
 
   /* site settings ---------------------------------------------------------- */
   heading("site settings — BRAND, SEARCH_PLACEHOLDER");
   w(
-    `SELECT cms.site_settings_update(\n` +
-      `  ${lit(C.BRAND.name)},\n` +
-      `  ${lit(C.BRAND.legalName)},\n` +
-      `  ${lit(C.BRAND.address)},\n` +
-      `  ${lit(C.BRAND.phone)},\n` +
-      `  ${lit(C.BRAND.email)},\n` +
-      `  ${lit(C.SEARCH_PLACEHOLDER)},\n` +
-      `  ${media("/figma/header/logo-main.svg")},\n` +
-      `  ${media("/figma/footer/logo-a.svg")}\n` +
-      `);`,
+    siteSettingsUpdate(
+      C.BRAND,
+      C.SEARCH_PLACEHOLDER,
+      media("/figma/header/logo-main.svg"),
+      media("/figma/footer/logo-a.svg"),
+    ),
   );
 
   /* footer navigation ------------------------------------------------------ */
@@ -366,12 +717,9 @@ function build(C) {
   w("BEGIN");
 
   const emitGroup = (menuKey, group) => {
-    w(`  v_group := (cms.nav_item_create(${lit(menuKey)}, ${lit(group.title)}, '#')).id;`);
+    w(`  ${navItemCreate(menuKey, group.title, "#", "NULL")} RETURNING id INTO v_group;`);
     for (const label of group.links) {
-      w(
-        `  PERFORM cms.nav_item_create(${lit(menuKey)}, ${lit(label)}, ` +
-          `${lit(footerHref(label, group.title))}, v_group);`,
-      );
+      w(`  ${navItemCreate(menuKey, label, footerHref(label, group.title), "v_group")};`);
     }
   };
 
@@ -379,41 +727,21 @@ function build(C) {
   C.FOOTER_SECONDARY.forEach((column, i) => {
     for (const group of column) emitGroup(`footer-col-${i + 1}`, group);
   });
-  w("  PERFORM cms.nav_item_create('footer-utility', 'Help & Support', '/support');");
+  w(`  ${navItemCreate("footer-utility", "Help & Support", "/support", "NULL")};`);
   w("END");
   w("$seed$;");
 
   /* section blocks --------------------------------------------------------- */
   heading("section shells — the title / subtitle / CTA every fold shares");
   for (const b of BLOCKS(C)) {
-    const args = [
-      `  p_page_slug           => 'home'`,
-      `  p_section_key         => ${lit(b.key)}`,
-      `  p_title               => ${lit(b.title ?? "")}`,
-    ];
-    if (b.subtitle) args.push(`  p_subtitle            => ${lit(b.subtitle)}`);
-    if (b.subtitleMobile) args.push(`  p_subtitle_mobile     => ${lit(b.subtitleMobile)}`);
-    if (b.titleBreakAfter) args.push(`  p_title_break_after   => ${b.titleBreakAfter}`);
-    if (b.subtitleBreakAfter) args.push(`  p_subtitle_break_after => ${b.subtitleBreakAfter}`);
-    if (b.ctaLabel) args.push(`  p_cta_label           => ${lit(b.ctaLabel)}`);
-    if (b.ctaHref) args.push(`  p_cta_href            => ${lit(b.ctaHref)}`);
-    if (b.arrowHref) args.push(`  p_arrow_href          => ${lit(b.arrowHref)}`);
-    if (b.arrowLabel) args.push(`  p_arrow_label         => ${lit(b.arrowLabel)}`);
     w();
-    w(`SELECT cms.section_block_update(`);
-    w(args.join(",\n"));
-    w(`);`);
+    w(sectionBlockUpdate(b));
   }
 
   /* market pulse ----------------------------------------------------------- */
   heading("market pulse — MARKET_PULSE");
   w(`DELETE FROM cms.ticker_items WHERE section_id = ${section("market-pulse")};`);
-  C.MARKET_PULSE.forEach((t, i) => {
-    w(
-      `SELECT cms.ticker_create(${section("market-pulse")}, ${lit(t.name)}, ` +
-        `${lit(t.price)}, ${lit(t.change)}, ${lit(t.direction)}, ${i + 1});`,
-    );
-  });
+  C.MARKET_PULSE.forEach((t, i) => w(tickerCreate("market-pulse", t, i + 1)));
 
   /* bento ------------------------------------------------------------------ */
   heading("explore our world — BENTO");
@@ -433,18 +761,9 @@ function build(C) {
       "/figma/bento/baskets-phone.png", null],
   ];
   bentoCards.forEach(([key, lines, art, art2, lev], i) => {
-    w(
-      `SELECT cms.bento_card_create(${section("bento")}, ${lit(key)}, ${arr(lines)}, NULL,\n` +
-        `  ${lit(lev?.upto ?? null)}, ${lit(lev?.value ?? null)}, ${lit(lev?.label ?? null)},\n` +
-        `  ${media(art)}, ${media(art2)}, ${i + 1});`,
-    );
+    w(bentoCardCreate("bento", key, lines, lev, media(art), media(art2), i + 1));
   });
-  C.BENTO.support.stats.forEach((s, i) => {
-    w(
-      `SELECT cms.stat_create(${section("bento")}, ${lit(s.value)}, ${lit(s.label.join(" "))},\n` +
-        `  ${arr(s.label)}, '', NULL, 'support', ${i + 1});`,
-    );
-  });
+  C.BENTO.support.stats.forEach((s, i) => w(statCreate("bento", s, "support", i + 1)));
 
   /* IPOs ------------------------------------------------------------------- */
   heading("IPOs — IPO_TABS, IPOS");
@@ -455,21 +774,9 @@ function build(C) {
   w("DECLARE v_tab BIGINT;");
   w("BEGIN");
   C.IPO_TABS.forEach((label, ti) => {
-    w(
-      `  v_tab := (cms.tab_create(${section("ipos")}, ${lit(slugify(label))}, ` +
-        `${lit(label)}, NULL, NULL, ${ti + 1})).id;`,
-    );
+    w(`  ${tabCreate("ipos", label, null, null, ti + 1)}`);
     /* The site shows the same six cards under every tab today. */
-    C.IPOS.forEach((ipo, i) => {
-      w(
-        `  PERFORM cms.ipo_create(v_tab, ${lit(ipo.name)}, ${lit(ipo.status)},\n` +
-          `    ${lit(ipo.dateRange)}, ${lit(ipo.priceBand)}, ${lit(ipo.issueSize)},\n` +
-          `    ${lit(ipo.minInvestment)}, ${lit(ipo.minInvestmentUnit)},\n` +
-          `    ${lit(ipo.listingNote)}, ${lit(ipo.listingDate)},\n` +
-          `    ${lit(ipo.closingNote)}, ${lit(ipo.closingDate)},\n` +
-          `    'Apply', 'Know More', NULL, NULL, ${i + 1});`,
-      );
-    });
+    C.IPOS.forEach((ipo, i) => w(`  ${ipoCreate(ipo, i + 1)}`));
   });
   w("END");
   w("$seed$;");
@@ -484,18 +791,8 @@ function build(C) {
     [C.OFFERINGS_TABS[0], C.LOANS],
     [C.OFFERINGS_TABS[1], C.INSURANCE],
   ].forEach(([label, cards], ti) => {
-    w(
-      `  v_tab := (cms.tab_create(${section("offerings")}, ${lit(slugify(label))}, ` +
-        `${lit(label)}, NULL, NULL, ${ti + 1})).id;`,
-    );
-    cards.forEach((c, i) => {
-      w(
-        `  PERFORM cms.offering_create(v_tab, ${lit(c.slug)}, ${lit(c.title)},\n` +
-          `    ${lit(c.lede)}, ${lit(c.highlightLead ?? "")}, ${lit(c.highlight)},\n` +
-          `    ${lit(c.cta)}, ${lit(c.ctaMobile)}, NULL, ${c.mobileOrder},\n` +
-          `    ${media(c.art)}, ${media(c.artMobile ?? null)}, ${i + 1});`,
-      );
-    });
+    w(`  ${tabCreate("offerings", label, null, null, ti + 1)}`);
+    cards.forEach((c, i) => w(`  ${offeringCreate(c, i + 1)}`));
   });
   w("END");
   w("$seed$;");
@@ -510,13 +807,10 @@ function build(C) {
   w("DECLARE v_card BIGINT;");
   w("BEGIN");
   C.PURPOSE.cards.forEach((card, i) => {
-    w(
-      `  v_card := (cms.purpose_card_create(${section("purpose")}, ${lit(card.slug)},\n` +
-        `    ${lit(card.title)}, ${lit(card.lede)}, ${lit(card.cta)}, NULL,\n` +
-        `    ${media(`/figma/purpose/${card.slug}.png`)}, ${i + 1})).id;`,
-    );
+    const art = media(`/figma/purpose/${card.slug}.png`);
+    w(`  ${purposeCardCreate("purpose", card, art, i + 1)}`);
     card.points.forEach((point, pi) => {
-      w(`  PERFORM cms.purpose_point_create(v_card, ${lit(point)}, ${pi + 1});`);
+      w(`  ${lineCreate("purpose_card_points", "card_id", "v_card", point, pi + 1)}`);
     });
   });
   w("END");
@@ -532,15 +826,12 @@ function build(C) {
   w("BEGIN");
   C.PLATFORM_TABS.forEach((label, ti) => {
     const t = C.PLATFORM_PANEL_TRANSITION[label];
-    w(
-      `  v_tab := (cms.tab_create(${section("platform")}, ${lit(slugify(label))}, ` +
-        `${lit(label)}, ${t ? t.durationMs : "NULL"}, ${lit(t?.easing ?? null)}, ${ti + 1})).id;`,
-    );
+    w(`  ${tabCreate("platform", label, t?.durationMs, t?.easing ?? null, ti + 1)}`);
     (C.PLATFORM.steps[label] ?? []).forEach((step, i) => {
-      w(`  PERFORM cms.platform_step_create(v_tab, ${lit(step.title)}, ${lit(step.body)}, ${i + 1});`);
+      w(`  ${platformStepCreate(step, i + 1)}`);
     });
     (C.PLATFORM.panels[label] ?? []).forEach((url, i) => {
-      w(`  PERFORM cms.platform_panel_create(v_tab, ${media(url)}, ${i}, ${i + 1});`);
+      w(`  ${platformPanelCreate(media(url), i, i + 1)}`);
     });
   });
   w("END");
@@ -555,15 +846,9 @@ function build(C) {
   w("DECLARE v_tab BIGINT;");
   w("BEGIN");
   C.RESEARCH_TABS.forEach((label, ti) => {
-    w(
-      `  v_tab := (cms.tab_create(${section("research")}, ${lit(slugify(label))}, ` +
-        `${lit(label)}, NULL, NULL, ${ti + 1})).id;`,
-    );
+    w(`  ${tabCreate("research", label, null, null, ti + 1)}`);
     C.RESEARCH.forEach((r, i) => {
-      w(
-        `  PERFORM cms.research_create(v_tab, ${lit(r.title)}, ${lit(r.kind)},\n` +
-          `    ${lit(isoDate(r.date))}, NULL, ${media(`/figma/research/report-${i + 1}.png`)}, ${i + 1});`,
-      );
+      w(`  ${researchCreate(r, media(`/figma/research/report-${i + 1}.png`), i + 1)}`);
     });
   });
   w("END");
@@ -572,15 +857,9 @@ function build(C) {
   /* news ------------------------------------------------------------------- */
   heading("your daily market digest — NEWS");
   w(`DELETE FROM cms.news_items WHERE section_id = ${section("news")};`);
-  w(
-    `SELECT cms.news_create(${section("news")}, ${lit(C.NEWS.lead.title)},\n` +
-      `  ${lit(C.NEWS.lead.timestamp)}, NULL, TRUE, ${media("/figma/news/lead.png")}, 1);`,
-  );
+  w(newsCreate("news", C.NEWS.lead, true, media("/figma/news/lead.png"), 1));
   C.NEWS.items.forEach((item, i) => {
-    w(
-      `SELECT cms.news_create(${section("news")}, ${lit(item.title)},\n` +
-        `  ${lit(item.timestamp)}, NULL, FALSE, ${media(`/figma/news/item-${i + 1}.png`)}, ${i + 2});`,
-    );
+    w(newsCreate("news", item, false, media(`/figma/news/item-${i + 1}.png`), i + 2));
   });
 
   /* learn ------------------------------------------------------------------ */
@@ -591,16 +870,9 @@ function build(C) {
   w("DECLARE v_tab BIGINT;");
   w("BEGIN");
   C.LEARN_TABS.forEach((label, ti) => {
-    w(
-      `  v_tab := (cms.tab_create(${section("learn")}, ${lit(slugify(label))}, ` +
-        `${lit(label)}, NULL, NULL, ${ti + 1})).id;`,
-    );
+    w(`  ${tabCreate("learn", label, null, null, ti + 1)}`);
     C.LESSONS.forEach((lesson, i) => {
-      w(
-        `  PERFORM cms.lesson_create(v_tab, ${lit(lesson.title)}, ${lit(lesson.duration)},\n` +
-          `    ${lit(isoDate(lesson.date))}, NULL, ` +
-          `${media(`/figma/learn/lesson-${(i % 4) + 1}.png`)}, ${i + 1});`,
-      );
+      w(`  ${lessonCreate(lesson, media(`/figma/learn/lesson-${(i % 4) + 1}.png`), i + 1)}`);
     });
   });
   w("END");
@@ -610,12 +882,7 @@ function build(C) {
   heading("testimonials — TESTIMONIALS");
   w("-- No avatar column: the card renders quote and author only (design §9).");
   w(`DELETE FROM cms.testimonials WHERE section_id = ${section("testimonials")};`);
-  C.TESTIMONIALS.forEach((t, i) => {
-    w(
-      `SELECT cms.testimonial_create(${section("testimonials")}, ${lit(t.quote)},\n` +
-        `  ${lit(t.author)}, ${i + 1});`,
-    );
-  });
+  C.TESTIMONIALS.forEach((t, i) => w(testimonialCreate("testimonials", t, i + 1)));
 
   /* pricing ---------------------------------------------------------------- */
   heading("pricing — PLANS");
@@ -624,13 +891,9 @@ function build(C) {
   w("DECLARE v_plan BIGINT;");
   w("BEGIN");
   C.PLANS.forEach((plan, i) => {
-    w(
-      `  v_plan := (cms.plan_create(${section("pricing")}, ${lit(plan.name)}, ${lit(plan.price)},\n` +
-        `    ${lit(plan.priceNote ?? "")}, ${lit(plan.accent)}, '', NULL,\n` +
-        `    ${media(`/figma/pricing/${plan.accent}.png`)}, ${i + 1})).id;`,
-    );
+    w(`  ${planCreate("pricing", plan, media(`/figma/pricing/${plan.accent}.png`), i + 1)}`);
     plan.features.forEach((feature, fi) => {
-      w(`  PERFORM cms.plan_feature_create(v_plan, ${lit(feature)}, ${fi + 1});`);
+      w(`  ${lineCreate("pricing_plan_features", "plan_id", "v_plan", feature, fi + 1)}`);
     });
   });
   w("END");
@@ -639,12 +902,7 @@ function build(C) {
   /* FAQ -------------------------------------------------------------------- */
   heading("FAQ — FAQS");
   w(`DELETE FROM cms.faq_items WHERE section_id = ${section("faq")};`);
-  C.FAQS.forEach((faq, i) => {
-    w(
-      `SELECT cms.faq_create(${section("faq")}, ${lit(faq.question)},\n` +
-        `  ${lit(faq.answer)}, ${i + 1});`,
-    );
-  });
+  C.FAQS.forEach((faq, i) => w(faqCreate("faq", faq, i + 1)));
 
   /* app promo -------------------------------------------------------------- */
   heading("app download promo — FOOTER_CTA");
@@ -652,19 +910,11 @@ function build(C) {
   w("-- fold renders exactly what it renders today while scheduling a replacement");
   w("-- becomes possible without a code change (design §8.3).");
   w(`DELETE FROM cms.promo_banners WHERE section_id = ${section("app-promo")};`);
-  w(
-    `SELECT cms.banner_create(${section("app-promo")}, ${lit(C.FOOTER_CTA.title)},\n` +
-      `  ${lit(C.FOOTER_CTA.body)}, ${lit(C.FOOTER_CTA.cta)}, '/download-app',\n` +
-      `  ${media("/figma/footer/phone.png")}, NULL, NULL, NULL, 1);`,
-  );
+  w(bannerCreate("app-promo", C.FOOTER_CTA, "/download-app", media("/figma/footer/phone.png"), 1));
 
   /* sticky nudge ----------------------------------------------------------- */
   heading("sticky nudge — STICKY_NUDGE");
-  w(
-    `SELECT cms.sticky_nudge_update('home', ${lit(C.STICKY_NUDGE.title)},\n` +
-      `  ${lit(C.STICKY_NUDGE.mobilePlaceholder)}, ${lit(C.STICKY_NUDGE.namePlaceholder)},\n` +
-      `  ${lit(C.STICKY_NUDGE.cta)}, NULL, 'sticky-nudge');`,
-  );
+  w(stickyNudgeUpdate("sticky-nudge", C.STICKY_NUDGE));
 
   /* footer content --------------------------------------------------------- */
   heading("footer legal, stock index, keyword chips — FOOTER_LEGAL, STOCK_*");
@@ -677,19 +927,15 @@ function build(C) {
     ["warning", "Fraud warning", C.FOOTER_LEGAL.warning],
     ["copyright", "Copyright", C.FOOTER_LEGAL.copyright],
   ];
-  legal.forEach(([key, name, body], i) => {
-    w(`SELECT cms.legal_create(${lit(key)}, ${lit(name)}, ${lit(body)}, ${i + 1});`);
-  });
+  legal.forEach(([key, name, body], i) => w(legalCreate(key, name, body, i + 1)));
   w();
   w("DELETE FROM cms.stock_index_letters;");
   C.STOCK_INDEX_LETTERS.forEach((letter, i) => {
-    w(`SELECT cms.stock_letter_create(${lit(letter)}, ${lit(`/stocks/${letter.toLowerCase()}`)}, ${i + 1});`);
+    w(stockLetterCreate(letter, `/stocks/${letter.toLowerCase()}`, i + 1));
   });
   w();
   w("DELETE FROM cms.stock_links;");
-  C.STOCK_LINKS.forEach((label, i) => {
-    w(`SELECT cms.stock_link_create(${lit(label)}, '/stocks', ${i + 1});`);
-  });
+  C.STOCK_LINKS.forEach((label, i) => w(stockLinkCreate(label, "/stocks", i + 1)));
 
   w();
   w("COMMIT;");

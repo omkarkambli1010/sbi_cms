@@ -52,6 +52,26 @@ const leadership = await load("sbi-leadership");
 
 const lit = (v) => (v === null || v === undefined ? "NULL" : `'${String(v).replace(/'/g, "''")}'`);
 
+/*
+ * The seeds are plain SQL: they have to run on a database with no stored
+ * routines, so each statement below is written out in full.
+ */
+
+/** A text argument. A quoted value with a quote inside it is cast explicitly. */
+function text(value) {
+  if (value === null || value === undefined) return "(NULL)::TEXT";
+  return String(value).includes("'") ? `(${lit(value)})::TEXT` : lit(value);
+}
+
+/** Required columns are trimmed; optional ones fall back to empty. */
+const req = (value) => `btrim(${text(value)})`;
+const opt = (value) => `coalesce(${text(value)}, '')`;
+
+/** The id of a page's section. */
+const sectionId = (page, section) =>
+  "(SELECT s.id FROM cms.page_sections s JOIN cms.pages p ON p.id = s.page_id " +
+  `WHERE p.slug = ${req(page)} AND s.section_key = ${req(section)})`;
+
 /** A JSON value as a dollar-quoted jsonb literal. The tag cannot occur in content. */
 const json = (obj) => `$j$${JSON.stringify(obj)}$j$::jsonb`;
 
@@ -68,29 +88,45 @@ const HEADER = (file, what) => `-- =============================================
 SET search_path = cms, public;
 
 BEGIN;
-
--- Media ids are not known until the assets are registered, so content below
--- names an image as "@media:<url>" and this resolves it. Dropped on commit.
-CREATE OR REPLACE FUNCTION pg_temp.seed_media(p JSONB) RETURNS JSONB
-LANGUAGE sql AS $$
-  SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(
-           e.key,
-           CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string'
-                THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8)))
-                ELSE e.value END), '{}'::jsonb))
-    FROM jsonb_each(p) AS e;
-$$;
 `;
+
+/**
+ * Media ids are not known until the assets are registered, so content names an
+ * image as "@media:<url>" and this expression swaps in the id.
+ */
+const withMediaIds = (data) =>
+  "((SELECT jsonb_strip_nulls(coalesce(jsonb_object_agg(e.key, " +
+  "CASE WHEN right(e.key, 6) = '_media' AND jsonb_typeof(e.value) = 'string' " +
+  "THEN to_jsonb((SELECT m.id FROM cms.media_assets m WHERE m.url = substr(e.value #>> '{}', 8))) " +
+  `ELSE e.value END), '{}'::jsonb)) FROM jsonb_each(${json(data)}) AS e))::JSONB`;
 
 const MIME = { png: "image/png", svg: "image/svg+xml", jpg: "image/jpeg", webp: "image/webp" };
 
-/** media_create upserts by url, so an editor's upload of the same path survives. */
+/** Media rows are upserted by url, so an editor's upload of the same path survives. */
 function mediaSql(urls) {
   return [...new Set(urls)]
     .map((url) => {
       const file = url.split("/").pop();
-      const ext = file.split(".").pop();
-      return `SELECT cms.media_create(${lit(url)}, ${lit(file)}, ${lit(MIME[ext] ?? "application/octet-stream")}, '', ${lit(file)}, NULL, NULL, NULL, ${lit(url.split("/")[2])});`;
+      const mime = MIME[file.split(".").pop()] ?? "application/octet-stream";
+      return `INSERT INTO cms.media_assets (
+    url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
+  )
+  VALUES (
+    ${req(url)}, ${req(file)}, ${req(mime)}, ${opt("")},
+    ${text(file)}, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(${req(url.split("/")[2])}, ''), 'general'),
+    (NULL)::BIGINT
+  )
+${"  "}
+${"  "}
+  ON CONFLICT (url) DO UPDATE
+     SET file_name = EXCLUDED.file_name,
+         mime_type = EXCLUDED.mime_type,
+         alt_text  = EXCLUDED.alt_text,
+         title     = EXCLUDED.title,
+         byte_size = EXCLUDED.byte_size,
+         width     = EXCLUDED.width,
+         height    = EXCLUDED.height,
+         folder    = EXCLUDED.folder;`;
     })
     .join("\n");
 }
@@ -116,22 +152,42 @@ ON CONFLICT (page_id, section_key) DO UPDATE
 }
 
 const block = (page, section, data) =>
-  `SELECT cms.content_block_update(${lit(page)}, ${lit(section)}, pg_temp.seed_media(${json(data)}));`;
+  `INSERT INTO cms.content_blocks (section_id, data)
+VALUES (${sectionId(page, section)}, ${withMediaIds(data)})
+ON CONFLICT (section_id) DO UPDATE SET data = EXCLUDED.data;`;
 
 function items(page, section, collection, rows) {
-  const id = `cms.section_id_for(${lit(page)}, ${lit(section)})`;
+  const id = sectionId(page, section);
   return [
     `DELETE FROM cms.content_items WHERE section_id = ${id} AND collection = ${lit(collection)};`,
     ...rows.map(
-      ({ key = null, active = true, ...data }, i) =>
-        `SELECT cms.content_item_create(${id}, ${lit(collection)}, ${lit(key)}, pg_temp.seed_media(${json(data)}), ${i + 1});` +
-        (active ? "" : ""),
+      ({ key = null, ...data }, i) =>
+        `INSERT INTO cms.content_items (section_id, collection, item_key, data, display_order)
+VALUES ((${id})::BIGINT, ${req(collection)}, nullif(btrim(coalesce(${text(key)}, '')), ''), ${withMediaIds(data)},
+        coalesce(${i + 1}, (SELECT coalesce(max(display_order), 0) + 1 FROM cms.content_items WHERE section_id = (${id})::BIGINT AND collection = ${req(collection)})));`,
     ),
   ].join("\n");
 }
 
 const seo = (slug, title, description, keywords, canonical) =>
-  `SELECT cms.seo_upsert(${lit(slug)}, ${lit(title)}, ${lit(description)}, ARRAY[${keywords.map(lit).join(", ")}], ${lit(canonical)}, NULL, NULL, NULL, 'index,follow');`;
+  `INSERT INTO cms.seo_metadata (
+    page_id, meta_title, meta_description, meta_keywords, canonical_url,
+    og_title, og_description, og_image_media_id, robots
+  )
+  VALUES (
+    (SELECT id FROM cms.pages WHERE slug = ${req(slug)}), ${opt(title)}, ${opt(description)},
+    coalesce((ARRAY[${keywords.map(lit).join(", ")}])::TEXT[], '{}'), ${text(canonical)}, (NULL)::TEXT, (NULL)::TEXT,
+    (NULL)::BIGINT, coalesce(nullif(btrim('index,follow'), ''), 'index,follow')
+  )
+  ON CONFLICT (page_id) DO UPDATE
+     SET meta_title        = EXCLUDED.meta_title,
+         meta_description  = EXCLUDED.meta_description,
+         meta_keywords     = EXCLUDED.meta_keywords,
+         canonical_url     = EXCLUDED.canonical_url,
+         og_title          = EXCLUDED.og_title,
+         og_description    = EXCLUDED.og_description,
+         og_image_media_id = EXCLUDED.og_image_media_id,
+         robots            = EXCLUDED.robots;`;
 
 const crumbs = (list) => list.map(([label, href]) => ({ label, ...(href ? { href } : {}) }));
 
