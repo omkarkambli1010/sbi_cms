@@ -2,6 +2,7 @@
 
 import { useId } from "react";
 
+import { resolveSpec } from "@/lib/imageSpec";
 import type { FieldDef } from "@/server/cms/registry";
 
 import MediaPicker from "./MediaPicker";
@@ -21,6 +22,8 @@ export interface FieldProps {
   value: unknown;
   error?: string;
   onChange: (name: string, value: unknown) => void;
+  /** The rest of the row, for image slots whose size depends on it. */
+  values?: Record<string, unknown>;
 }
 
 /** A media reference, however the API happened to serialise it. */
@@ -30,7 +33,7 @@ function toMediaId(value: unknown): number | null {
   return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-export default function Field({ field, value, error, onChange }: FieldProps) {
+export default function Field({ field, value, error, onChange, values }: FieldProps) {
   const id = useId();
   const describedBy = [error ? `${id}-error` : null, field.help ? `${id}-help` : null]
     .filter(Boolean)
@@ -137,7 +140,11 @@ export default function Field({ field, value, error, onChange }: FieldProps) {
            call site: every media field on every screen went through this
            branch, and every one of them showed "Nothing chosen" for an image
            that was in fact set. */
-        <MediaPicker value={toMediaId(value)} onChange={(mediaId) => set(mediaId)} />
+        <MediaPicker
+          value={toMediaId(value)}
+          spec={field.image ? resolveSpec(field.image, values) : undefined}
+          onChange={(mediaId) => set(mediaId)}
+        />
       ) : null}
 
       {["text", "slug", "href", "number", "date", "datetime"].includes(field.kind) ? (

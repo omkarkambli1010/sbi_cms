@@ -53,7 +53,7 @@ const generated = JSON.parse(
     footer: home.FOOTER_COLLECTIONS,
     blockFields: home.BLOCK_FIELDS,
     pages: CONTENT_PAGES,
-  }),
+  }, (key, value) => (key === "image" ? undefined : value)),
 );
 
 const raw = readFileSync(TARGET, "utf8");

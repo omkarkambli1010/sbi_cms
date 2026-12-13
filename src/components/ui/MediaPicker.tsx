@@ -1,15 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-import { api } from "@/lib/apiClient";
+import { api, ApiError } from "@/lib/apiClient";
+import { checkImage, describeSpec, IMAGE_TYPES, MAX_IMAGE_BYTES, type ImageSpec } from "@/lib/imageSpec";
+import { measureFile, measureUrl } from "@/lib/measureImage";
 import { previewUrl } from "@/lib/mediaUrl";
 
 import Drawer from "./Drawer";
 import styles from "./mediaPicker.module.css";
 
 /**
- * Choosing an image, without leaving the form.
+ * Uploading or choosing an image, without leaving the form.
  *
  * Shows what is currently set rather than an id, because "17" tells an editor
  * nothing about whether the right picture is attached.
@@ -27,9 +29,11 @@ export interface MediaAsset {
 interface MediaPickerProps {
   value: number | null;
   onChange: (id: number | null) => void;
+  /** The size the slot takes. Without one, any image is accepted. */
+  spec?: ImageSpec;
 }
 
-export default function MediaPicker({ value, onChange }: MediaPickerProps) {
+export default function MediaPicker({ value, onChange, spec }: MediaPickerProps) {
   const [open, setOpen] = useState(false);
   const [fetched, setFetched] = useState<MediaAsset | null>(null);
   const [looked, setLooked] = useState<number | null>(null);
@@ -65,6 +69,79 @@ export default function MediaPicker({ value, onChange }: MediaPickerProps) {
     };
   }, [value]);
 
+  const [uploading, setUploading] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+
+  /* An upload finishes after the editor may have typed in other fields, and
+     the onChange captured at click time would write those edits away. */
+  const latestChange = useRef(onChange);
+  const mounted = useRef(true);
+  useEffect(() => {
+    latestChange.current = onChange;
+  });
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  function attach(asset: MediaAsset) {
+    const id = Number(asset.id);
+    setFetched({ ...asset, id });
+    setLooked(id);
+    setProblem(null);
+    latestChange.current(id);
+  }
+
+  async function upload(file: File) {
+    setProblem(null);
+
+    if (!IMAGE_TYPES.includes(file.type)) {
+      setProblem("Upload a PNG, JPG, WebP, GIF, AVIF or SVG file.");
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      setProblem(`That file is larger than ${MAX_IMAGE_BYTES / 1024 / 1024} MB.`);
+      return;
+    }
+
+    setUploading(true);
+    try {
+      const refusal = spec ? checkImage(spec, await measureFile(file)) : null;
+      if (refusal) {
+        setProblem(refusal);
+        return;
+      }
+
+      const form = new FormData();
+      form.set("file", file);
+      const asset = await api.upload<MediaAsset>("/api/admin/media", form);
+      if (mounted.current) attach(asset);
+    } catch (error) {
+      setProblem(
+        error instanceof ApiError ? (error.fields.file ?? error.message) : "Upload failed. Try again.",
+      );
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  /** A library picture has to fit the slot just as an upload does. */
+  async function pick(asset: MediaAsset): Promise<string | null> {
+    const size = spec ? await measureUrl(previewUrl(asset.url), asset.mime_type) : null;
+    const refusal = spec && size ? checkImage(spec, size) : null;
+    if (refusal) return refusal;
+
+    attach(asset);
+    /* One that cannot be loaded here cannot be judged. It is attached, since
+       the file may well be right, but the editor is told it went unchecked. */
+    if (spec && !size) setProblem("Its size could not be checked, because the image did not load here.");
+    setOpen(false);
+    return null;
+  }
+
   return (
     <div className={styles.picker}>
       <div className={styles.preview}>
@@ -82,27 +159,59 @@ export default function MediaPicker({ value, onChange }: MediaPickerProps) {
         <span className={styles.name}>{current?.file_name ?? "Nothing chosen"}</span>
 
         <div className={styles.actions}>
+          <button
+            type="button"
+            className={styles.action}
+            disabled={uploading}
+            onClick={() => input.current?.click()}
+          >
+            {uploading ? "Uploading…" : "Upload file"}
+          </button>
           <button type="button" className={styles.action} onClick={() => setOpen(true)}>
-            {value ? "Replace" : "Choose image"}
+            Choose from library
           </button>
           {value ? (
-            <button type="button" className={styles.action} onClick={() => onChange(null)}>
+            <button
+              type="button"
+              className={styles.action}
+              onClick={() => {
+                setProblem(null);
+                onChange(null);
+              }}
+            >
               Clear
             </button>
           ) : null}
         </div>
+
+        <input
+          ref={input}
+          type="file"
+          accept={IMAGE_TYPES.join(",")}
+          hidden
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            /* Cleared so choosing the same file again still fires. */
+            event.target.value = "";
+            if (file) void upload(file);
+          }}
+        />
+
+        <p className={styles.hint}>
+          {spec ? `Size: ${describeSpec(spec)}. ` : ""}PNG, JPG, WebP, GIF, AVIF or SVG, up to{" "}
+          {MAX_IMAGE_BYTES / 1024 / 1024} MB.
+        </p>
+        {problem ? (
+          <p className={styles.problem} role="alert">
+            {problem}
+          </p>
+        ) : null}
       </div>
 
       <MediaBrowser
         open={open}
         onClose={() => setOpen(false)}
-        onPick={(asset) => {
-          const id = Number(asset.id);
-          setFetched({ ...asset, id });
-          setLooked(id);
-          onChange(id);
-          setOpen(false);
-        }}
+        onPick={pick}
       />
     </div>
   );
@@ -115,8 +224,9 @@ function MediaBrowser({
 }: {
   open: boolean;
   onClose: () => void;
-  onPick: (asset: MediaAsset) => void;
+  onPick: (asset: MediaAsset) => Promise<string | null>;
 }) {
+  const [refusal, setRefusal] = useState<string | null>(null);
   const [items, setItems] = useState<MediaAsset[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
@@ -142,7 +252,14 @@ function MediaBrowser({
   }, [open, search, load]);
 
   return (
-    <Drawer open={open} title="Media library" onRequestClose={onClose}>
+    <Drawer
+      open={open}
+      title="Media library"
+      onRequestClose={() => {
+        setRefusal(null);
+        onClose();
+      }}
+    >
       <input
         className={styles.search}
         placeholder="Search by file name or alt text"
@@ -150,18 +267,24 @@ function MediaBrowser({
         onChange={(event) => setSearch(event.target.value)}
       />
 
+      {refusal ? (
+        <p className={styles.problem} role="alert">
+          {refusal}
+        </p>
+      ) : null}
+
       {loading && items.length === 0 ? <p className={styles.note}>Loading…</p> : null}
 
       {!loading && items.length === 0 ? (
         <p className={styles.note}>
-          Nothing matches that. Upload images from the Media library screen.
+          Nothing matches that. Use “Upload file” on the form to add an image.
         </p>
       ) : null}
 
       <ul className={styles.grid}>
         {items.map((asset) => (
           <li key={asset.id}>
-            <button type="button" className={styles.tile} onClick={() => onPick(asset)}>
+            <button type="button" className={styles.tile} onClick={() => void onPick(asset).then(setRefusal)}>
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src={previewUrl(asset.url)} alt="" />
               <span>{asset.file_name}</span>

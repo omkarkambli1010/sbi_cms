@@ -32,7 +32,7 @@ const CONTACT_FIELDS: readonly FieldDef[] = [
   { name: "address", label: "Address", kind: "textarea" },
   { name: "phone", label: "Phone", kind: "text", help: "Printed as written; the tel: link strips the spaces." },
   { name: "email", label: "Email", kind: "text" },
-  { name: "footer_logo_media_id", label: "Footer logo", kind: "media" },
+  { name: "footer_logo_media_id", label: "Footer logo", kind: "media", image: "footer-logo" },
   {
     name: "connect_label",
     label: "Heading over the social icons",

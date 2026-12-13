@@ -39,7 +39,7 @@ const HEADER_SETTINGS_FIELDS: readonly FieldDef[] = [
     kind: "text",
     help: "The grey text inside the search field.",
   },
-  { name: "logo_media_id", label: "Wordmark", kind: "media" },
+  { name: "logo_media_id", label: "Wordmark", kind: "media", image: "header-logo" },
 ];
 
 interface Settings extends Record<string, unknown> {

@@ -53,7 +53,27 @@
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.action:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-3);
+}
+
+.problem {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: #b3261e;
 }
 
 .action {

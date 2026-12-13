@@ -24,6 +24,8 @@
  * secrets and no database access — only names and labels.
  */
 
+import type { ImageSlot } from "@/lib/imageSpec";
+
 /* --- field descriptions --------------------------------------------------- */
 
 export type FieldKind =
@@ -57,6 +59,8 @@ export interface FieldDef {
   readonly options?: readonly string[];
   readonly help?: string;
   readonly max?: number;
+  /** For `media`: which size rule an upload is held to. */
+  readonly image?: ImageSlot;
 }
 
 /**
@@ -176,7 +180,7 @@ const HERO: SectionDef = {
         },
         { name: "value", label: "Value", kind: "text", help: "Blank is allowed only for a logo tile." },
         { name: "label", label: "Label", kind: "text", required: true },
-        { name: "icon_media_id", label: "Icon", kind: "media" },
+        { name: "icon_media_id", label: "Icon", kind: "media", image: "kpi-icon" },
       ],
       createArgs: ["kpi_key", "kind", "value", "label", "icon_media_id"],
       /* kpi_key and kind are creation-time decisions; hero_kpi_update takes
@@ -245,7 +249,7 @@ const BENTO: SectionDef = {
         { name: "leverage_upto", label: "Leverage — lead word", kind: "text" },
         { name: "leverage_value", label: "Leverage — value", kind: "text" },
         { name: "leverage_label", label: "Leverage — label", kind: "text" },
-        { name: "art_media_id", label: "Artwork", kind: "media" },
+        { name: "art_media_id", label: "Artwork", kind: "media", image: "bento" },
       ],
       createArgs: [
         "card_key",
@@ -405,7 +409,7 @@ const OFFERINGS: SectionDef = {
         f.lede,
         f.ctaHref,
         f.ctaNewTab,
-        { name: "art_media_id", label: "Artwork", kind: "media" },
+        { name: "art_media_id", label: "Artwork", kind: "media", image: "offering" },
       ],
       createArgs: [
         "slug",
@@ -456,7 +460,7 @@ const PURPOSE: SectionDef = {
         f.lede,
         f.ctaHref,
         f.ctaNewTab,
-        { name: "art_media_id", label: "Artwork", kind: "media" },
+        { name: "art_media_id", label: "Artwork", kind: "media", image: "purpose" },
       ],
       retired: ["cta_label"],
       createArgs: [
@@ -507,7 +511,7 @@ const PLATFORM: SectionDef = {
       fnPrefix: "platform_panel",
       parent: "tab",
       fields: [
-        { name: "media_id", label: "Panel image", kind: "media" },
+        { name: "media_id", label: "Panel image", kind: "media", image: "platform-panel" },
         {
           name: "step_index",
           label: "Step",
@@ -535,7 +539,7 @@ const RESEARCH: SectionDef = {
       fields: [
         { ...f.title, label: "Report name" },
         f.href,
-        { name: "cover_media_id", label: "Thumbnail", kind: "media" },
+        { name: "cover_media_id", label: "Thumbnail", kind: "media", image: "research-cover" },
       ],
       createArgs: ["title", "kind", "published_on", "href", "cover_media_id", DISPLAY_ORDER],
       updateArgs: ["title", "kind", "published_on", "href", "cover_media_id"],
@@ -563,7 +567,7 @@ const NEWS: SectionDef = {
         f.title,
         { name: "published_label", label: "Timestamp", kind: "text", help: "Printed as written." },
         f.href,
-        { name: "image_media_id", label: "Image", kind: "media" },
+        { name: "image_media_id", label: "Image", kind: "media", image: "news" },
       ],
       /* is_lead is no longer chosen: the first featured story is the lead. The
          argument remains because news_create still takes it; the API fills it
@@ -588,7 +592,7 @@ const LEARN: SectionDef = {
       fields: [
         f.title,
         f.href,
-        { name: "thumbnail_media_id", label: "Thumbnail", kind: "media" },
+        { name: "thumbnail_media_id", label: "Thumbnail", kind: "media", image: "lesson" },
       ],
       createArgs: ["title", "duration", "published_on", "href", "thumbnail_media_id", DISPLAY_ORDER],
       updateArgs: ["title", "duration", "published_on", "href", "thumbnail_media_id"],
@@ -703,7 +707,7 @@ const APP_PROMO: SectionDef = {
         f.title,
         { name: "description", label: "Body", kind: "textarea" },
         f.ctaHref,
-        { name: "image_media_id", label: "Artwork", kind: "media" },
+        { name: "image_media_id", label: "Artwork", kind: "media", image: "app-banner" },
       ],
       retired: ["cta_label", "image_mobile_media_id", "starts_at", "ends_at"],
       createArgs: [
@@ -849,7 +853,7 @@ export const HERO_FIELDS: readonly FieldDef[] = [
   { name: "subtext_line_2", label: "Hero banner text, second line", kind: "text" },
   { name: "watermark_left", label: "Hero banner blur text, left", kind: "text" },
   { name: "watermark_right", label: "Hero banner blur text, right", kind: "text" },
-  { name: "mockup_media_id", label: "Centre image / GIF", kind: "media" },
+  { name: "mockup_media_id", label: "Centre image / GIF", kind: "media", image: "home-hero" },
 ];
 
 /** `sticky_nudge` — the bar that follows the reader down the page. */

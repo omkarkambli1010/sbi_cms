@@ -23,7 +23,7 @@ const SEO_FIELDS: readonly FieldDef[] = [
   { name: "canonical_url", label: "Canonical URL", kind: "text", max: 500, help: "The preferred address for this page, e.g. https://www.sbisecurities.in/about." },
   { name: "og_title", label: "Social title", kind: "text", max: 200, help: "Falls back to the page title." },
   { name: "og_description", label: "Social description", kind: "textarea", max: 500 },
-  { name: "og_image_media_id", label: "Social image", kind: "media" },
+  { name: "og_image_media_id", label: "Social image", kind: "media", image: "social-share" },
   { name: "robots", label: "Robots", kind: "select", options: ["index,follow", "noindex,follow", "index,nofollow", "noindex,nofollow"] },
 ];
 

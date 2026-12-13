@@ -113,6 +113,7 @@ export default function ItemDrawer({
             field={field}
             value={values[field.name]}
             error={errors[field.name]}
+            values={values}
             onChange={(name, value) => onChange({ ...values, [name]: value })}
           />
         ))}
