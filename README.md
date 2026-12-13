@@ -88,3 +88,33 @@ Port 3001 so it does not collide with the marketing site on 3000.
 
 Copy `.env.example` to `.env.local`. Leaving `CMS_API_BASE_URL` unset keeps
 fallback content — which is the intended state today.
+
+## UAT and production deployment
+
+| | UAT | Production |
+| --- | --- | --- |
+| Settings file (copy from `<file>.example`) | `.env.uat` | `.env.production` |
+| Build | `npm run build:uat` | `npm run build:prod` |
+| Start locally | `npm run start:uat` | `npm run start:prod` |
+
+Each command takes values only from its own file (or the shell, if the file is
+absent). Both builds write the same place, so the last one built is what is
+there:
+
+```
+.next/standalone/
+  server.js        run with: node server.js
+  package.json
+  node_modules/    only what the server needs
+  .next/           compiled app and static assets
+  public/
+  .env             copy of the settings file, including any secrets
+  DEPLOY_ENV       "uat" or "production"
+```
+
+Copy that folder to the server and run `node server.js`. Set `PORT` and
+`HOSTNAME` to change where it listens.
+
+Uploaded media is not part of the package. Point the backend's `CMS_MEDIA_DIR`
+at a folder that survives redeployment and serve it at `/uploads` from the web
+server.

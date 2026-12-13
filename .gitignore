@@ -3,5 +3,7 @@ node_modules
 out
 .env
 .env.local
+.env.uat
+.env.production
 *.tsbuildinfo
 next-env.d.ts
