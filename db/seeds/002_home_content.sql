@@ -329,7 +329,7 @@ INSERT INTO cms.media_assets (
     url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
   )
   VALUES (
-    btrim('/figma/offerings/life-insurance.png'), btrim('life-insurance.png'), btrim('image/png'), coalesce('', ''),
+    btrim('/figma/offerings/life-insurance.svg'), btrim('life-insurance.svg'), btrim('image/svg+xml'), coalesce('', ''),
     (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
     (NULL)::BIGINT
   )
@@ -348,7 +348,7 @@ INSERT INTO cms.media_assets (
     url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
   )
   VALUES (
-    btrim('/figma/offerings/health-insurance.png'), btrim('health-insurance.png'), btrim('image/png'), coalesce('', ''),
+    btrim('/figma/offerings/health-insurance.svg'), btrim('health-insurance.svg'), btrim('image/svg+xml'), coalesce('', ''),
     (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
     (NULL)::BIGINT
   )
@@ -367,7 +367,7 @@ INSERT INTO cms.media_assets (
     url, file_name, mime_type, alt_text, title, byte_size, width, height, folder, uploaded_by
   )
   VALUES (
-    btrim('/figma/offerings/term-insurance.png'), btrim('term-insurance.png'), btrim('image/png'), coalesce('', ''),
+    btrim('/figma/offerings/term-insurance.svg'), btrim('term-insurance.svg'), btrim('image/svg+xml'), coalesce('', ''),
     (NULL)::TEXT, (NULL)::BIGINT, (NULL)::INTEGER, (NULL)::INTEGER, coalesce(nullif(btrim('offerings'), ''), 'general'),
     (NULL)::BIGINT
   )
@@ -2542,7 +2542,7 @@ BEGIN
     coalesce('', ''), coalesce(('Cover your family''s future.')::TEXT, ''),
     coalesce('Get Started', ''), coalesce('Explore', ''),
     nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(1, 0),
-    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/life-insurance.png'))::BIGINT, (NULL)::BIGINT,
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/life-insurance.svg'))::BIGINT, (NULL)::BIGINT,
     coalesce(1,
              (SELECT coalesce(max(display_order), 0) + 1
                 FROM cms.offering_cards WHERE tab_id = (v_tab)::BIGINT)),
@@ -2558,7 +2558,7 @@ BEGIN
     coalesce('', ''), coalesce('Cashless hospital network.', ''),
     coalesce('Get Started', ''), coalesce('Explore', ''),
     nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(2, 0),
-    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/health-insurance.png'))::BIGINT, (NULL)::BIGINT,
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/health-insurance.svg'))::BIGINT, (NULL)::BIGINT,
     coalesce(2,
              (SELECT coalesce(max(display_order), 0) + 1
                 FROM cms.offering_cards WHERE tab_id = (v_tab)::BIGINT)),
@@ -2574,7 +2574,7 @@ BEGIN
     coalesce('', ''), coalesce('Secure them for the long run.', ''),
     coalesce('Get Started', ''), coalesce('Explore', ''),
     nullif(btrim(coalesce((NULL)::TEXT, '')), ''), coalesce(3, 0),
-    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/term-insurance.png'))::BIGINT, (NULL)::BIGINT,
+    ((SELECT id FROM cms.media_assets WHERE url = '/figma/offerings/term-insurance.svg'))::BIGINT, (NULL)::BIGINT,
     coalesce(3,
              (SELECT coalesce(max(display_order), 0) + 1
                 FROM cms.offering_cards WHERE tab_id = (v_tab)::BIGINT)),
