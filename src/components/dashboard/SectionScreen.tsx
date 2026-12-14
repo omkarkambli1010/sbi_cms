@@ -36,6 +36,9 @@ interface SectionScreenProps {
   backHref?: string;
   /** Said under the heading, e.g. that this copy is shared by every page. */
   notice?: string;
+  /** For a shared fold: the page whose Hide/Show this screen controls, when it
+   *  is not the page the content is stored on. */
+  visibilityPage?: string;
 }
 
 interface SectionPayload {
@@ -49,6 +52,7 @@ export default function SectionScreen({
   pageLabel,
   backHref,
   notice,
+  visibilityPage = page,
 }: SectionScreenProps) {
   const pageHref = backHref ?? (page === "home" ? "/dashboard/home" : `/dashboard/pages/${page}`);
   const tabs = [{ key: "section", label: "Section" }, ...def.collections];
@@ -119,7 +123,13 @@ export default function SectionScreen({
             <ShellForm def={def} data={data} page={page} />
           )
         ) : (
-          <CollectionTab section={def.key} def={active as CollectionDef} page={page} />
+          <CollectionTab
+            section={def.key}
+            def={active as CollectionDef}
+            page={page}
+            visibilityPage={visibilityPage}
+            pageLabel={pageLabel}
+          />
         )}
       </div>
     </>
@@ -185,10 +195,14 @@ function CollectionTab({
   section,
   def,
   page,
+  visibilityPage,
+  pageLabel,
 }: {
   section: string;
   def: CollectionDef;
   page: string;
+  visibilityPage: string;
+  pageLabel?: string;
 }) {
   const sourceKey = PARENT_SOURCE[def.parent];
   const [parents, setParents] = useState<{ id: number; label: string }[] | null>(null);
@@ -223,7 +237,15 @@ function CollectionTab({
   }, [page, section, sourceKey]);
 
   if (!sourceKey) {
-    return <CollectionPanel section={section} def={def} page={page} />;
+    return (
+      <CollectionPanel
+        section={section}
+        def={def}
+        page={page}
+        visibilityPage={visibilityPage}
+        pageLabel={pageLabel}
+      />
+    );
   }
 
   if (parents === null) return <Skeleton rows={3} />;

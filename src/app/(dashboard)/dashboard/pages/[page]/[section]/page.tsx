@@ -51,7 +51,8 @@ export default async function PageSectionScreen({ params }: Params) {
         def={shared}
         pageLabel={def.label}
         backHref={`/dashboard/pages/${page}`}
-        notice="Shared: what you save here appears on every page that has this section. Whether this page shows it is still set on the page's own section list."
+        visibilityPage={page}
+        notice="Shared: what you save here appears on every page that has this section. Hide/Show on the banner affects only this page."
       />
     );
   }

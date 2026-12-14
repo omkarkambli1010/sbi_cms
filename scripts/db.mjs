@@ -81,22 +81,25 @@ if (!DATABASE_URL) {
 /* --- helpers -------------------------------------------------------------- */
 
 function newClient() {
-  // return new pg.Client({ connectionString: DATABASE_URL, application_name: "sbi-cms-cli" });
+  // Local connection
+  return new pg.Client({ connectionString: DATABASE_URL, application_name: "sbi-cms-cli" });
 
-  const client = new pg.Client({
-        connectionString: DATABASE_URL,
-        application_name: "sbi-cms-cli",
-        connectionTimeoutMillis: 15000,
-        ssl: {
-            rejectUnauthorized: false
-        }
-    });
+  // RDS connection (SSL), kept for future reference
 
-    client.on("error", (err) => {
-        console.error("[DB] PostgreSQL client error:", err.message);
-    });
+  // const client = new pg.Client({
+  //       connectionString: DATABASE_URL,
+  //       application_name: "sbi-cms-cli",
+  //       connectionTimeoutMillis: 15000,
+  //       ssl: {
+  //           rejectUnauthorized: false
+  //       }
+  //   });
 
-    return client;
+  //   client.on("error", (err) => {
+  //       console.error("[DB] PostgreSQL client error:", err.message);
+  //   });
+
+  //   return client;
 }
 
 async function sqlFiles(dir) {

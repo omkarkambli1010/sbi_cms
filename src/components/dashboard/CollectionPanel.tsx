@@ -9,6 +9,7 @@ import { useReorder } from "@/components/ui/useReorder";
 import { api, ApiError } from "@/lib/apiClient";
 import type { CollectionDef, OnPage, ParentKind } from "@/server/cms/registry";
 
+import PageVisibility from "./PageVisibility";
 import ItemDrawer, { type ItemValues } from "./ItemDrawer";
 import styles from "./section.module.css";
 
@@ -56,6 +57,9 @@ interface CollectionPanelProps {
   routes?: CollectionRoutes;
   /** The page this section is on; defaults to the home page. */
   page?: string;
+  /** For content shared by every page: the page Hide/Show applies to. */
+  visibilityPage?: string;
+  pageLabel?: string;
 }
 
 /** The sibling collection a parent chooser is filled from. */
@@ -120,6 +124,8 @@ export default function CollectionPanel({
   parentLabel,
   routes,
   page = "home",
+  visibilityPage = page,
+  pageLabel = "Home page",
 }: CollectionPanelProps) {
   const toast = useToast();
 
@@ -426,18 +432,30 @@ export default function CollectionPanel({
                 </div>
 
                 <div className={styles.rowActions}>
-                  <span
-                    className={`${styles.pill} ${status.live ? styles.pillLive : styles.pillOff}`}
-                  >
-                    {status.text}
-                  </span>
-                  <button
-                    type="button"
-                    className={styles.rowButton}
-                    onClick={() => void toggleActive(row)}
-                  >
-                    {featured ? (hidden ? "Feature" : "Unfeature") : hidden ? "Show" : "Hide"}
-                  </button>
+                  {section === "app-promo" ? (
+                    <PageVisibility
+                      section={section}
+                      page={visibilityPage}
+                      pageLabel={pageLabel}
+                      rowHidden={hidden}
+                      showRow={() => toggleActive(row)}
+                    />
+                  ) : (
+                    <>
+                      <span
+                        className={`${styles.pill} ${status.live ? styles.pillLive : styles.pillOff}`}
+                      >
+                        {status.text}
+                      </span>
+                      <button
+                        type="button"
+                        className={styles.rowButton}
+                        onClick={() => void toggleActive(row)}
+                      >
+                        {featured ? (hidden ? "Feature" : "Unfeature") : hidden ? "Show" : "Hide"}
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     className={styles.rowButton}

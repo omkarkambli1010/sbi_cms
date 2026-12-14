@@ -30,7 +30,7 @@ export default async function SectionPage({ params }: Params) {
       def={def}
       notice={
         def.key === "app-promo"
-          ? "Shared: what you save here appears on every page that has this section."
+          ? "Shared: what you save here appears on every page that has this section. Hide/Show on the banner affects only the Home page."
           : undefined
       }
     />
