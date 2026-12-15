@@ -15,6 +15,9 @@ export function backendOrigin(): string {
   return (process.env.CMS_BACKEND_URL?.trim() || "http://127.0.0.1:8080").replace(/\/+$/, "");
 }
 
+/** Every endpoint is versioned; the browser client uses the same prefix. */
+const API_PREFIX = "/api/v1";
+
 export interface SessionUser {
   id: number;
   /** The numeric staff code people sign in with. */
@@ -37,7 +40,7 @@ export async function backendGet<T>(path: string): Promise<T | null> {
   const cookieHeader = (await cookies()).toString();
 
   try {
-    const response = await fetch(`${backendOrigin()}${path}`, {
+    const response = await fetch(`${backendOrigin()}${API_PREFIX}${path}`, {
       headers: cookieHeader ? { cookie: cookieHeader } : undefined,
       cache: "no-store",
     });
@@ -52,7 +55,7 @@ export async function backendGet<T>(path: string): Promise<T | null> {
 
 /** Who is signed in, and whether that is only the development bypass. */
 export async function getSession(): Promise<{ user: SessionUser | null; bypassed: boolean }> {
-  const data = await backendGet<{ user: SessionUser | null; bypassed: boolean }>("/api/auth/me");
+  const data = await backendGet<{ user: SessionUser | null; bypassed: boolean }>("/auth/me");
 
   return { user: data?.user ?? null, bypassed: Boolean(data?.bypassed) };
 }

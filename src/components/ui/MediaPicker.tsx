@@ -1,17 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { api, ApiError } from "@/lib/apiClient";
 import { checkImage, describeSpec, IMAGE_TYPES, MAX_IMAGE_BYTES, type ImageSpec } from "@/lib/imageSpec";
-import { measureFile, measureUrl } from "@/lib/measureImage";
+import { measureFile } from "@/lib/measureImage";
 import { previewUrl } from "@/lib/mediaUrl";
 
-import Drawer from "./Drawer";
 import styles from "./mediaPicker.module.css";
 
 /**
- * Uploading or choosing an image, without leaving the form.
+ * Uploading an image, without leaving the form. Pictures are uploaded, not
+ * picked from the library.
  *
  * Shows what is currently set rather than an id, because "17" tells an editor
  * nothing about whether the right picture is attached.
@@ -34,7 +34,6 @@ interface MediaPickerProps {
 }
 
 export default function MediaPicker({ value, onChange, spec }: MediaPickerProps) {
-  const [open, setOpen] = useState(false);
   const [fetched, setFetched] = useState<MediaAsset | null>(null);
   const [looked, setLooked] = useState<number | null>(null);
 
@@ -49,7 +48,7 @@ export default function MediaPicker({ value, onChange, spec }: MediaPickerProps)
     let cancelled = false;
 
     api
-      .get<{ asset: MediaAsset }>(`/api/admin/media/${value}`)
+      .get<{ asset: MediaAsset }>(`/admin/media/get-media/${value}`)
       .then((data) => {
         /* pg returns BIGINT as a string, so normalise before the identity
            check below — "17" === 17 is false, and the picker would report a
@@ -117,7 +116,7 @@ export default function MediaPicker({ value, onChange, spec }: MediaPickerProps)
 
       const form = new FormData();
       form.set("file", file);
-      const asset = await api.upload<MediaAsset>("/api/admin/media", form);
+      const asset = await api.upload<MediaAsset>("/admin/media/upload-media", form);
       if (mounted.current) attach(asset);
     } catch (error) {
       setProblem(
@@ -126,20 +125,6 @@ export default function MediaPicker({ value, onChange, spec }: MediaPickerProps)
     } finally {
       setUploading(false);
     }
-  }
-
-  /** A library picture has to fit the slot just as an upload does. */
-  async function pick(asset: MediaAsset): Promise<string | null> {
-    const size = spec ? await measureUrl(previewUrl(asset.url), asset.mime_type) : null;
-    const refusal = spec && size ? checkImage(spec, size) : null;
-    if (refusal) return refusal;
-
-    attach(asset);
-    /* One that cannot be loaded here cannot be judged. It is attached, since
-       the file may well be right, but the editor is told it went unchecked. */
-    if (spec && !size) setProblem("Its size could not be checked, because the image did not load here.");
-    setOpen(false);
-    return null;
   }
 
   return (
@@ -166,9 +151,6 @@ export default function MediaPicker({ value, onChange, spec }: MediaPickerProps)
             onClick={() => input.current?.click()}
           >
             {uploading ? "Uploading…" : "Upload file"}
-          </button>
-          <button type="button" className={styles.action} onClick={() => setOpen(true)}>
-            Choose from library
           </button>
           {value ? (
             <button
@@ -208,90 +190,6 @@ export default function MediaPicker({ value, onChange, spec }: MediaPickerProps)
         ) : null}
       </div>
 
-      <MediaBrowser
-        open={open}
-        onClose={() => setOpen(false)}
-        onPick={pick}
-      />
     </div>
-  );
-}
-
-function MediaBrowser({
-  open,
-  onClose,
-  onPick,
-}: {
-  open: boolean;
-  onClose: () => void;
-  onPick: (asset: MediaAsset) => Promise<string | null>;
-}) {
-  const [refusal, setRefusal] = useState<string | null>(null);
-  const [items, setItems] = useState<MediaAsset[]>([]);
-  const [search, setSearch] = useState("");
-  const [loading, setLoading] = useState(false);
-
-  const load = useCallback(async (term: string) => {
-    setLoading(true);
-    try {
-      const data = await api.get<{ items: MediaAsset[] }>(
-        `/api/admin/media?limit=60&search=${encodeURIComponent(term)}`,
-      );
-      setItems(data.items);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!open) return;
-
-    /* Debounced so typing a filename is not one request per keystroke. */
-    const timer = window.setTimeout(() => void load(search), 200);
-    return () => window.clearTimeout(timer);
-  }, [open, search, load]);
-
-  return (
-    <Drawer
-      open={open}
-      title="Media library"
-      onRequestClose={() => {
-        setRefusal(null);
-        onClose();
-      }}
-    >
-      <input
-        className={styles.search}
-        placeholder="Search by file name or alt text"
-        value={search}
-        onChange={(event) => setSearch(event.target.value)}
-      />
-
-      {refusal ? (
-        <p className={styles.problem} role="alert">
-          {refusal}
-        </p>
-      ) : null}
-
-      {loading && items.length === 0 ? <p className={styles.note}>Loading…</p> : null}
-
-      {!loading && items.length === 0 ? (
-        <p className={styles.note}>
-          Nothing matches that. Use “Upload file” on the form to add an image.
-        </p>
-      ) : null}
-
-      <ul className={styles.grid}>
-        {items.map((asset) => (
-          <li key={asset.id}>
-            <button type="button" className={styles.tile} onClick={() => void onPick(asset).then(setRefusal)}>
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={previewUrl(asset.url)} alt="" />
-              <span>{asset.file_name}</span>
-            </button>
-          </li>
-        ))}
-      </ul>
-    </Drawer>
   );
 }

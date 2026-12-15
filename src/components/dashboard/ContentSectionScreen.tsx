@@ -62,7 +62,7 @@ export default function ContentSectionScreen({ page, pageLabel, section }: Props
     let cancelled = false;
 
     api
-      .get<Payload>(`/api/admin/pages/${page}/${section.key}`)
+      .get<Payload>(`/admin/pages/${page}/get-section/${section.key}`)
       .then((payload) => {
         if (!cancelled) setData(payload);
       })
@@ -116,7 +116,7 @@ export default function ContentSectionScreen({ page, pageLabel, section }: Props
           <Skeleton rows={6} />
         ) : data ? (
           <BlockForm
-            endpoint={`/api/admin/pages/${page}/${section.key}`}
+            endpoint={`/admin/pages/${page}/update-section/${section.key}`}
             fields={section.block}
             initial={data.block}
             note="Leave a field blank and the page falls back to its built-in text for that field."

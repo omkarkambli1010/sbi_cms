@@ -12,7 +12,7 @@ import styles from "./section.module.css";
 
 /**
  * A page's SEO: the fields the public site turns into its <title>, meta tags,
- * canonical link and Open Graph card. Saved through /api/admin/seo/<slug>, which
+ * canonical link and Open Graph card. Saved through /api/v1/admin/update-seo/<slug>, which
  * every page already had; it simply had no screen.
  */
 
@@ -35,7 +35,7 @@ export default function SeoScreen({ slug, pageLabel }: { slug: string; pageLabel
   useEffect(() => {
     let cancelled = false;
     api
-      .get<Record<string, unknown>>(`/api/admin/seo/${slug}`)
+      .get<Record<string, unknown>>(`/admin/get-seo/${slug}`)
       .then((row) => {
         if (!cancelled) setData(row);
       })
@@ -64,7 +64,7 @@ export default function SeoScreen({ slug, pageLabel }: { slug: string; pageLabel
       {data === null && !failure ? <Skeleton rows={6} /> : null}
       {data ? (
         <BlockForm
-          endpoint={`/api/admin/seo/${slug}`}
+          endpoint={`/admin/update-seo/${slug}`}
           fields={SEO_FIELDS}
           initial={data}
           note="Leave a field blank and the page falls back to its built-in value."

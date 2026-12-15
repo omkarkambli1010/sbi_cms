@@ -153,3 +153,29 @@
   color: var(--brand);
   text-decoration: underline;
 }
+
+/* The word-processor style editor (biographies). */
+
+.editor {
+  min-height: 220px;
+  max-height: 520px;
+  overflow-y: auto;
+  font-size: 14px;
+  line-height: 1.6;
+  white-space: normal;
+}
+
+.editor p {
+  margin: 0 0 12px;
+}
+
+.editor ul {
+  margin: 0 0 12px;
+  padding-left: 22px;
+  list-style: disc;
+}
+
+.editor a {
+  color: var(--brand);
+  text-decoration: underline;
+}

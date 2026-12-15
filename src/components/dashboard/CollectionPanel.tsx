@@ -30,16 +30,20 @@ export interface Row {
 /**
  * Where this collection's endpoints live.
  *
- * The fifteen folds all sit under /api/admin/home/<section>/<collection> and
+ * The fifteen folds all sit under /api/v1/admin/home/<section>/<collection> and
  * get these for free. Navigation does not — its items are addressed by menu
  * for listing and by id for editing — so the paths are a parameter rather
  * than something this component assumes.
  */
 export interface CollectionRoutes {
-  /** GET the list, POST a new row. */
+  /** GET the list. */
   list: string;
-  /** PUT and DELETE one row. */
-  item: (id: string | number) => string;
+  /** POST a new row. */
+  add: string;
+  /** PUT one row. */
+  update: (id: string | number) => string;
+  /** DELETE one row. */
+  remove: (id: string | number) => string;
   /** PATCH the active flag. */
   active: (id: string | number) => string;
   /** POST the new order. */
@@ -144,15 +148,20 @@ export default function CollectionPanel({
   const [confirmDelete, setConfirmDelete] = useState<Row | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const base = `/api/admin/pages/${page}/${section}/${def.key}`;
+  /* Each endpoint is /<action-name>/<section>/<collection>[/<id>]; the action
+     names are the backend's (internal/server/router.go). */
+  const root = `/admin/pages/${page}`;
+  const tail = `${section}/${def.key}`;
   const query = parentId === null ? "" : `?parent=${parentId}`;
 
   /* The default is the home-page shape; `routes` replaces it wholesale. */
   const path: CollectionRoutes = routes ?? {
-    list: `${base}${query}`,
-    item: (id) => `${base}/${id}`,
-    active: (id) => `${base}/${id}/active`,
-    reorder: `${base}/reorder${query}`,
+    list: `${root}/list-items/${tail}${query}`,
+    add: `${root}/add-item/${tail}`,
+    update: (id) => `${root}/update-item/${tail}/${id}`,
+    remove: (id) => `${root}/delete-item/${tail}/${id}`,
+    active: (id) => `${root}/set-item-active/${tail}/${id}`,
+    reorder: `${root}/reorder-items/${tail}${query}`,
   };
 
   /* Reading is an effect keyed on what is being read; writing bumps
@@ -243,7 +252,7 @@ export default function CollectionPanel({
   function openAdd() {
     const blank: ItemValues = {};
     for (const field of def.fields) {
-      blank[field.name] = field.kind === "lines" ? [] : field.kind === "boolean" ? false : "";
+      blank[field.name] = field.kind === "lines" || field.kind === "richparagraphs" ? [] : field.kind === "boolean" ? false : "";
     }
     setValues(blank);
     setOriginal(blank);
@@ -256,7 +265,7 @@ export default function CollectionPanel({
     for (const field of def.fields) {
       const value = row[field.name];
       next[field.name] =
-        field.kind === "lines"
+        field.kind === "lines" || field.kind === "richparagraphs"
           ? Array.isArray(value)
             ? value
             : []
@@ -274,10 +283,10 @@ export default function CollectionPanel({
 
   async function save() {
     if (adding) {
-      await api.post(path.list, values);
+      await api.post(path.add, values);
       toast.success(`${def.label.replace(/s$/, "")} added`);
     } else if (editing) {
-      await api.put(path.item(editing.id), values);
+      await api.put(path.update(editing.id), values);
       toast.success("Changes saved");
     }
 
@@ -310,7 +319,7 @@ export default function CollectionPanel({
     setDeleting(true);
 
     try {
-      await api.del(path.item(row.id));
+      await api.del(path.remove(row.id));
       toast.success("Deleted");
       setConfirmDelete(null);
       refresh();

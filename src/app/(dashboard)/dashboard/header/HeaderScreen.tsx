@@ -63,7 +63,7 @@ export default function HeaderScreen() {
     let cancelled = false;
 
     api
-      .get<Settings>("/api/admin/settings")
+      .get<Settings>("/admin/get-settings")
       .then((data) => {
         if (cancelled) return;
         setSettings(data);
@@ -119,7 +119,7 @@ export default function HeaderScreen() {
           <Skeleton rows={4} />
         ) : settings ? (
           <BlockForm
-            endpoint="/api/admin/settings"
+            endpoint="/admin/update-settings"
             fields={HEADER_SETTINGS_FIELDS}
             initial={settings}
             /* The rest of the row travels with every save. Sending only the

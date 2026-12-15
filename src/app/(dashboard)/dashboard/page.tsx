@@ -15,7 +15,7 @@ interface Overview {
 export default async function OverviewPage() {
   /* The backend reports database health itself, and answers null when it
      cannot be reached at all; both read as "not answering" here. */
-  const overview = await backendGet<Overview>("/api/admin/overview");
+  const overview = await backendGet<Overview>("/admin/overview");
   const healthy = overview?.database.healthy ?? false;
   const counts = overview?.counts ?? [];
 

@@ -24,7 +24,7 @@ export default function LoginForm() {
     setBusy(true);
 
     try {
-      await api.post("/api/auth/login", { username, password });
+      await api.post("/auth/login", { username, password });
 
       /* refresh() as well as push(): the dashboard layout reads the session
          on the server, so the cache for it has to be thrown away or the

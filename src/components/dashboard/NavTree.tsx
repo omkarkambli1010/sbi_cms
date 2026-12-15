@@ -70,14 +70,14 @@ export default function NavTree({ menuKey, noun = "link" }: NavTreeProps) {
   const [confirmDelete, setConfirmDelete] = useState<NavRow | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const base = `/api/admin/navigation/${menuKey}`;
+  const base = `/admin/navigation`;
   const refresh = useCallback(() => setVersion((n) => n + 1), []);
 
   useEffect(() => {
     let cancelled = false;
 
     api
-      .get<{ items: NavRow[] }>(base)
+      .get<{ items: NavRow[] }>(`${base}/list-nav-items/${menuKey}`)
       .then((data) => {
         if (cancelled) return;
         setRows(Array.isArray(data?.items) ? data.items : []);
@@ -92,7 +92,7 @@ export default function NavTree({ menuKey, noun = "link" }: NavTreeProps) {
     return () => {
       cancelled = true;
     };
-  }, [base, version]);
+  }, [base, menuKey, version]);
 
   const childrenOf = useMemo(() => {
     const map = new Map<string | null, NavRow[]>();
@@ -160,19 +160,19 @@ export default function NavTree({ menuKey, noun = "link" }: NavTreeProps) {
 
     try {
       if (adding) {
-        await api.post(base, {
+        await api.post(`${base}/add-nav-item/${menuKey}`, {
           ...body,
           parent_id: draft.parent_id === "" ? null : Number(draft.parent_id),
         });
         toast.success(`${noun[0].toUpperCase()}${noun.slice(1)} added`);
       } else if (editing) {
-        await api.put(`/api/admin/navigation/items/${editing.id}`, body);
+        await api.put(`/admin/navigation/update-nav-item/${editing.id}`, body);
 
         /* Two calls, because moving is its own verb — but only when the
            parent actually changed, so an ordinary edit does not shunt the
            link to the end of its level. */
         if (draft.parent_id !== original.parent_id) {
-          await api.patch(`/api/admin/navigation/items/${editing.id}/parent`, {
+          await api.patch(`/admin/navigation/move-nav-item/${editing.id}`, {
             parent_id: draft.parent_id === "" ? null : Number(draft.parent_id),
           });
         }
@@ -197,7 +197,7 @@ export default function NavTree({ menuKey, noun = "link" }: NavTreeProps) {
 
   async function toggle(row: NavRow) {
     try {
-      await api.patch(`/api/admin/navigation/items/${row.id}/active`, {
+      await api.patch(`/admin/navigation/set-nav-item-active/${row.id}`, {
         is_active: !row.is_active,
       });
       toast.success(row.is_active ? "Hidden from the menu" : "Showing in the menu");
@@ -211,7 +211,7 @@ export default function NavTree({ menuKey, noun = "link" }: NavTreeProps) {
     setDeleting(true);
 
     try {
-      await api.del(`/api/admin/navigation/items/${row.id}`);
+      await api.del(`/admin/navigation/delete-nav-item/${row.id}`);
       toast.success("Deleted");
       setConfirmDelete(null);
       refresh();
@@ -396,7 +396,7 @@ function NavLevel({
       const query = parentId === null ? "" : `?parent=${parentId}`;
 
       try {
-        await api.post(`/api/admin/navigation/${menuKey}/reorder${query}`, { ids });
+        await api.post(`/admin/navigation/reorder-nav-items/${menuKey}${query}`, { ids });
         toast.success("Order saved");
       } catch (error) {
         toast.error(error instanceof ApiError ? error.message : "The order was not saved.");

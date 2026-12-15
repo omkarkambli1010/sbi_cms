@@ -51,13 +51,24 @@ async function unwrap<T>(response: Response): Promise<T> {
   return body.data as T;
 }
 
+/**
+ * Where the Go API lives, as the browser reaches it: straight at the service,
+ * with no Next.js proxy in between. Calls look like
+ * `http://localhost:8080/api/v1/admin/...`, so the network tab shows the real
+ * endpoint. Set NEXT_PUBLIC_API_BASE_URL per environment (it is inlined at
+ * build time); the service must list this app's origin in CMS_CORS_ORIGINS.
+ */
+export const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || "http://localhost:8080/api/v1").replace(/\/+$/, "");
+
 async function send<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const response = await fetch(path, {
+  const response = await fetch(`${API_BASE}${path}`, {
     method,
     headers: body === undefined ? undefined : { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
-    /* Same-origin session cookie; never cache an admin read, or two editors
+    /* The session cookie belongs to the API's host, so it is sent explicitly
+       on these cross-origin calls. Never cache an admin read, or two editors
        see different truths. */
+    credentials: "include",
     cache: "no-store",
   });
 
@@ -73,7 +84,12 @@ export const api = {
 
   /** Uploads go as multipart, so they bypass the JSON body helper. */
   upload: async <T>(path: string, form: FormData): Promise<T> => {
-    const response = await fetch(path, { method: "POST", body: form, cache: "no-store" });
+    const response = await fetch(`${API_BASE}${path}`, {
+      method: "POST",
+      body: form,
+      credentials: "include",
+      cache: "no-store",
+    });
     return unwrap<T>(response);
   },
 };

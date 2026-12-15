@@ -3,7 +3,7 @@
  *
  * Two things read this file and they must never disagree:
  *
- *   - the API, which turns `/api/admin/home/<section>/<collection>` into a
+ *   - the API, which turns `/admin/home/<section>/<collection>` into a
  *     stored-function call, and
  *   - the dashboard, which decides from it which tabs a section screen shows
  *     and which inputs each drawer renders.
@@ -35,6 +35,9 @@ export type FieldKind =
      ever stored; see src/lib/richText.ts. */
   | "richtext"
   | "lines"
+  /* A list of paragraphs written in a word-processor style editor (a leader's
+     biography). Stored like `lines`, each string in the light markup. */
+  | "richparagraphs"
   | "slug"
   /* A link. Validated for scheme, not just length: a `javascript:` href
      stored here would execute on the public site. */

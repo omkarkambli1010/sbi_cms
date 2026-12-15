@@ -83,7 +83,7 @@ export default function FooterScreen() {
     let cancelled = false;
 
     api
-      .get<Settings>("/api/admin/settings")
+      .get<Settings>("/admin/get-settings")
       .then((data) => {
         if (cancelled) return;
         setSettings(data);
@@ -145,7 +145,7 @@ export default function FooterScreen() {
           <Skeleton rows={5} />
         ) : settings ? (
           <BlockForm
-            endpoint="/api/admin/settings"
+            endpoint="/admin/update-settings"
             fields={CONTACT_FIELDS}
             initial={settings}
             /* The header's fields travel with every save. Omitting them would

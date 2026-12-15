@@ -83,6 +83,12 @@ const lines = (name: string, label: string, o: Partial<FieldDef> = {}): FieldDef
   kind: "lines",
   ...o,
 });
+const richParagraphs = (name: string, label: string, o: Partial<FieldDef> = {}): FieldDef => ({
+  name,
+  label,
+  kind: "richparagraphs",
+  ...o,
+});
 const href = (name: string, label: string, o: Partial<FieldDef> = {}): FieldDef => ({
   name,
   label,
@@ -238,10 +244,26 @@ const ABOUT: PageDef = {
           key: "awards",
           label: "Awards",
           noun: "an award",
+          keyField: "slug",
           fields: [
             text("title", "Title", { required: true, max: 120, help: "Use a line break (Enter) where the design breaks the title." }),
             area("text", "Description", { max: 300 }),
             media("logo_media", "Logo", { image: "award-logo" }),
+            slug("slug", "Page address", {
+              max: 80,
+              help: "The award's own page is /about/awards/<address>. Leave empty to use one made from the title.",
+            }),
+            href("link", "Link", {
+              help: "Optional. Where the card goes when clicked, instead of its own page: a path such as /about or a full https:// address.",
+            }),
+            text("detail_heading", "Award page heading", {
+              max: 160,
+              help: "Optional. The title is used when this is empty.",
+            }),
+            media("detail_image", "Award page image", { image: "award-detail", help: "Shown above the text on the award's own page." }),
+            richParagraphs("detail_body", "Award page text", {
+              help: "Shown on the award's own page. Type or paste; bold, italic, links and bullets are kept.",
+            }),
           ],
         },
       ],
@@ -258,10 +280,20 @@ const ABOUT: PageDef = {
           noun: "an activity",
           keyField: "key",
           fields: [
-            slug("key", "Key", { help: "Optional handle, e.g. tata-memorial." }),
+            slug("key", "Page address", {
+              help: "The activity's own page is /about/csr/<address>, e.g. tata-memorial. Leave empty to use one made from the title.",
+            }),
             text("title", "Title", { required: true, max: 80 }),
             area("text", "Description", { max: 400, help: "Shown under the card while it is the active one." }),
             media("image_media", "Photo", { image: "csr-photo" }),
+            href("link", "Link", {
+              help: "Optional. Where the card goes when clicked, instead of its own page: a path such as /about or a full https:// address.",
+            }),
+            text("detail_heading", "Activity page heading", { max: 160, help: "Optional. The title is used when this is empty." }),
+            media("detail_image", "Activity page image", { image: "award-detail", help: "Shown above the text on the activity's own page." }),
+            richParagraphs("detail_body", "Activity page text", {
+              help: "Shown on the activity's own page. Type or paste; bold, italic, links and bullets are kept.",
+            }),
           ],
         },
       ],
@@ -363,7 +395,9 @@ const LEADERSHIP: PageDef = {
             text("role", "Role", { required: true, max: 200 }),
             multi("groups", "Shown under", LEADER_GROUPS, { help: "Tick every tab this leader appears on." }),
             media("photo_media", "Listing photo", { image: "leader-photo", help: "Square crop on the listing." }),
-            lines("bio", "Biography", { help: "One paragraph per line. Empty = no biography text." }),
+            richParagraphs("bio", "Biography", {
+              help: "Type or paste the biography. Bold, italic, links and bullets are kept when pasting from Word, Google Docs or a web page. Empty = no biography text.",
+            }),
           ],
         },
       ],

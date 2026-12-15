@@ -41,7 +41,7 @@ export default function PageVisibility({
     let cancelled = false;
 
     api
-      .get<SectionRow[]>(`/api/admin/sections?page=${page}`)
+      .get<SectionRow[]>(`/admin/list-sections?page=${page}`)
       .then((rows) => {
         if (!cancelled) setTarget(rows.find((candidate) => candidate.key === section) ?? null);
       })
@@ -65,7 +65,7 @@ export default function PageVisibility({
 
     try {
       if (current.isActive !== !showing) {
-        await api.patch(`/api/admin/sections/${current.id}`, { is_active: !showing });
+        await api.patch(`/admin/set-section-active/${current.id}`, { is_active: !showing });
         setTarget({ ...current, isActive: !showing });
       }
       if (!showing && rowHidden) await showRow();

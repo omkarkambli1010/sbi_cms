@@ -54,7 +54,7 @@ export default function SeoFilesScreen() {
   useEffect(() => {
     let cancelled = false;
     api
-      .get<{ items: SeoFile[] }>("/api/admin/seo-files")
+      .get<{ items: SeoFile[] }>("/admin/list-seo-files")
       .then((data) => {
         if (cancelled) return;
         setFiles(data.items);
@@ -91,7 +91,7 @@ export default function SeoFilesScreen() {
     setBusy(true);
     setProblem(null);
     try {
-      await api.put(`/api/admin/seo-files/${encodeURIComponent(clean)}`, { content });
+      await api.put(`/admin/upload-seo-file/${encodeURIComponent(clean)}`, { content });
       toast.success(`${clean} saved.`);
       setContent(null);
       setName("");
@@ -107,7 +107,7 @@ export default function SeoFilesScreen() {
 
   async function show(file: SeoFile) {
     try {
-      const row = await api.get<{ content: string }>(`/api/admin/seo-files/${encodeURIComponent(file.file_name)}`);
+      const row = await api.get<{ content: string }>(`/admin/get-seo-file/${encodeURIComponent(file.file_name)}`);
       setPreview({ name: file.file_name, content: row.content });
     } catch (error) {
       toast.error(error instanceof ApiError ? error.message : "Could not open the file.");
@@ -118,7 +118,7 @@ export default function SeoFilesScreen() {
     if (!removing) return;
     setBusy(true);
     try {
-      await api.del(`/api/admin/seo-files/${encodeURIComponent(removing.file_name)}`);
+      await api.del(`/admin/delete-seo-file/${encodeURIComponent(removing.file_name)}`);
       toast.success(`${removing.file_name} deleted.`);
       if (preview?.name === removing.file_name) setPreview(null);
       setRemoving(null);

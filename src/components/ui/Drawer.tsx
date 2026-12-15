@@ -27,6 +27,14 @@ export default function Drawer({ open, title, onRequestClose, footer, children }
   const panelRef = useRef<HTMLDivElement>(null);
   const restoreFocusTo = useRef<HTMLElement | null>(null);
 
+  /* The caller's handler is a new function on every render. Held in a ref so
+     the effect below runs once per open, not once per keystroke: re-running it
+     moved focus to the panel after every character typed in a field. */
+  const requestClose = useRef(onRequestClose);
+  useEffect(() => {
+    requestClose.current = onRequestClose;
+  });
+
   useEffect(() => {
     if (!open) return;
 
@@ -40,7 +48,7 @@ export default function Drawer({ open, title, onRequestClose, footer, children }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
-        onRequestClose();
+        requestClose.current();
         return;
       }
 
@@ -75,7 +83,7 @@ export default function Drawer({ open, title, onRequestClose, footer, children }
       document.body.style.overflow = previousOverflow;
       restoreFocusTo.current?.focus();
     };
-  }, [open, onRequestClose]);
+  }, [open]);
 
   if (!open) return null;
 

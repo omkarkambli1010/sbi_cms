@@ -6,6 +6,7 @@ import { resolveSpec } from "@/lib/imageSpec";
 import type { FieldDef } from "@/server/cms/registry";
 
 import MediaPicker from "./MediaPicker";
+import RichParagraphsInput from "./RichParagraphsInput";
 import RichTextInput from "./RichTextInput";
 import styles from "./field.module.css";
 
@@ -129,6 +130,16 @@ export default function Field({ field, value, error, onChange, values }: FieldPr
         <LinesInput
           id={id}
           value={Array.isArray(value) ? (value as string[]) : []}
+          describedBy={describedBy}
+          onChange={set}
+        />
+      ) : null}
+
+      {field.kind === "richparagraphs" ? (
+        <RichParagraphsInput
+          id={id}
+          value={Array.isArray(value) ? (value as string[]) : []}
+          invalid={Boolean(error)}
           describedBy={describedBy}
           onChange={set}
         />

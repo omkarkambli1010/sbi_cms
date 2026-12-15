@@ -83,7 +83,7 @@ export default function Topbar({ user }: TopbarProps) {
   }
 
   async function signOut() {
-    await api.post("/api/auth/logout");
+    await api.post("/auth/logout");
     router.push("/login");
     router.refresh();
   }

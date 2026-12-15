@@ -51,7 +51,7 @@ export default function PageMap({ page = "home" }: { page?: string }) {
     let cancelled = false;
 
     api
-      .get<SectionRow[]>(`/api/admin/sections?page=${page}`)
+      .get<SectionRow[]>(`/admin/list-sections?page=${page}`)
       .then((sections) => {
         if (cancelled) return;
         setRows(sections);
@@ -75,7 +75,7 @@ export default function PageMap({ page = "home" }: { page?: string }) {
   const commit = useCallback(
     async (ids: number[]) => {
       try {
-        await api.post("/api/admin/sections/reorder", { page, ids });
+        await api.post("/admin/reorder-sections", { page, ids });
         toast.success("Page order saved");
       } catch (error) {
         toast.error(
@@ -100,7 +100,7 @@ export default function PageMap({ page = "home" }: { page?: string }) {
     setBusyId(row.id);
 
     try {
-      await api.patch(`/api/admin/sections/${row.id}`, { is_active: !row.isActive });
+      await api.patch(`/admin/set-section-active/${row.id}`, { is_active: !row.isActive });
       toast.success(row.isActive ? `${row.label} hidden` : `${row.label} showing`);
       refresh();
     } catch (error) {

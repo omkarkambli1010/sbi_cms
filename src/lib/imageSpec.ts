@@ -26,6 +26,7 @@ export type ImageSlot =
   | "about-hero"
   | "value-icon"
   | "award-logo"
+  | "award-detail"
   | "csr-photo"
   | "life-photo"
   | "leader-photo";
@@ -101,6 +102,7 @@ const SPECS: Record<ImageSlot, ImageSpec> = {
   "about-hero": { shapes: [shape(1310, 2708, 335)] },
   "value-icon": { shapes: [shape(60, 60, 60)] },
   "award-logo": { range: { min: 1.2, max: 3, minWidth: 240, advice: "a landscape logo" } },
+  "award-detail": { range: { min: 1.3, max: 2.2, minWidth: 800, advice: "a wide landscape image, about 1200×675 px" } },
   "csr-photo": { shapes: [shape(580, 380)] },
   "life-photo": { shapes: [shape(554, 312, 500), shape(501, 321, 500), shape(501, 375, 500)] },
   /* Shown in a square box, cropped from the top. */

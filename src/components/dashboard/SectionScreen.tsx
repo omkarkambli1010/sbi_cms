@@ -66,7 +66,7 @@ export default function SectionScreen({
     let cancelled = false;
 
     api
-      .get<SectionPayload>(`/api/admin/pages/${page}/${def.key}`)
+      .get<SectionPayload>(`/admin/pages/${page}/get-section/${def.key}`)
       .then((payload) => {
         if (!cancelled) setData(payload);
       })
@@ -156,7 +156,7 @@ function ShellForm({
 
     return (
       <BlockForm
-        endpoint={`/api/admin/pages/${page}/${def.key}`}
+        endpoint={`/admin/pages/${page}/update-section/${def.key}`}
         fields={HERO_FIELDS}
         initial={hero}
         hidden={{ id: hero.id }}
@@ -168,7 +168,7 @@ function ShellForm({
   if (def.singleton === "sticky-nudge") {
     return (
       <BlockForm
-        endpoint={`/api/admin/pages/${page}/${def.key}`}
+        endpoint={`/admin/pages/${page}/update-section/${def.key}`}
         fields={STICKY_FIELDS}
         initial={data?.singleton ?? {}}
         note="The bar that follows the reader down the page."
@@ -178,7 +178,7 @@ function ShellForm({
 
   return (
     <BlockForm
-      endpoint={`/api/admin/pages/${page}/${def.key}`}
+      endpoint={`/admin/pages/${page}/update-section/${def.key}`}
       fields={BLOCK_FIELDS}
       initial={data?.block ?? {}}
       note="Leave a field blank and the page renders nothing in its place."
@@ -213,7 +213,7 @@ function CollectionTab({
     let cancelled = false;
 
     api
-      .get<{ items: Row[] }>(`/api/admin/pages/${page}/${section}/${sourceKey}`)
+      .get<{ items: Row[] }>(`/admin/pages/${page}/list-items/${section}/${sourceKey}`)
       .then((payload) => {
         if (cancelled) return;
 

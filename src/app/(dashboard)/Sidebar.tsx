@@ -70,7 +70,8 @@ export default function Sidebar() {
   const pathname = usePathname();
   const [drawerOpen, setDrawerOpen] = useState(false);
 
-  const inHome = pathname.startsWith("/dashboard/home");
+  const homeSeo = "/dashboard/seo/home";
+  const inHome = pathname.startsWith("/dashboard/home") || pathname === homeSeo;
   const inSiteWide = SITE_WIDE.some((i) => pathname.startsWith(i.href));
   const inLibrary = LIBRARY.some((i) => pathname.startsWith(i.href));
 
@@ -325,6 +326,16 @@ export default function Sidebar() {
                       </li>
                 );
               })}
+                  <li>
+                    <Link
+                      href={homeSeo}
+                      className={`${styles.foldLink} ${pathname === homeSeo ? styles.foldLinkActive : ""}`}
+                      aria-current={pathname === homeSeo ? "page" : undefined}
+                    >
+                      <span className={styles.foldIndex}>•</span>
+                      SEO
+                    </Link>
+                  </li>
                 </ol>
               </div>
             </div>

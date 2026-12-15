@@ -33,6 +33,13 @@ function address(name) {
 /* Server to server, so it may be a private or loopback address over http. */
 const backend = address("CMS_BACKEND_URL");
 
+/* The browser calls the API at this address directly (no proxy), so it must be
+   reachable from the editor's machine. */
+const api = address("NEXT_PUBLIC_API_BASE_URL");
+if (expected === "production" && api && ["localhost", "127.0.0.1"].includes(api.hostname)) {
+  errors.push("NEXT_PUBLIC_API_BASE_URL must not point to localhost in production.");
+}
+
 /* The browser loads images from this, so it must be public. */
 const media = address("NEXT_PUBLIC_MEDIA_ORIGIN");
 if (media && media.protocol !== "https:") errors.push("NEXT_PUBLIC_MEDIA_ORIGIN must use HTTPS.");
@@ -41,7 +48,7 @@ if (media && ["localhost", "127.0.0.1"].includes(media.hostname)) {
 }
 
 if (expected === "production") {
-  for (const [name, url] of [["CMS_BACKEND_URL", backend], ["NEXT_PUBLIC_MEDIA_ORIGIN", media]]) {
+  for (const [name, url] of [["CMS_BACKEND_URL", backend], ["NEXT_PUBLIC_API_BASE_URL", api], ["NEXT_PUBLIC_MEDIA_ORIGIN", media]]) {
     if (url && /uat|udn\.sbisecurities\.in/i.test(url.hostname)) errors.push(`${name} points to a UAT host.`);
   }
 }
