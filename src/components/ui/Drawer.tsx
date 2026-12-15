@@ -20,10 +20,12 @@ interface DrawerProps {
   /** Asked, not told. The caller may refuse while the form is dirty. */
   onRequestClose: () => void;
   footer?: React.ReactNode;
+  /** A write is in flight: the form shows as a skeleton until it settles. */
+  busy?: boolean;
   children: React.ReactNode;
 }
 
-export default function Drawer({ open, title, onRequestClose, footer, children }: DrawerProps) {
+export default function Drawer({ open, title, onRequestClose, footer, busy, children }: DrawerProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const restoreFocusTo = useRef<HTMLElement | null>(null);
 
@@ -106,7 +108,9 @@ export default function Drawer({ open, title, onRequestClose, footer, children }
           </button>
         </header>
 
-        <div className={styles.body}>{children}</div>
+        <div className={`${styles.body} ${busy ? styles.busy : ""}`} aria-busy={busy || undefined}>
+          {children}
+        </div>
 
         {footer ? <footer className={styles.foot}>{footer}</footer> : null}
       </div>

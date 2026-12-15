@@ -93,3 +93,37 @@
     padding: 16px;
   }
 }
+
+/* While saving, every field turns into a shimmering placeholder in place. */
+.busy {
+  pointer-events: none;
+}
+
+.busy > * {
+  position: relative;
+  color: transparent !important;
+}
+
+.busy > *::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--r-12);
+  background: linear-gradient(
+    90deg,
+    #eeecfb 20%,
+    #dcd9f6 50%,
+    #eeecfb 80%
+  );
+  background-size: 300% 100%;
+  animation: shimmer 1.5s linear infinite;
+}
+
+@keyframes shimmer {
+  from {
+    background-position: 150% 0;
+  }
+  to {
+    background-position: -150% 0;
+  }
+}

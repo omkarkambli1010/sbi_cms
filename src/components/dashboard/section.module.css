@@ -401,3 +401,37 @@
     padding: 20px;
   }
 }
+
+/* While saving, the fields turn into shimmering placeholders in place. */
+.formBusy {
+  pointer-events: none;
+}
+
+.formBusy > *:not(.formFoot) {
+  position: relative;
+  color: transparent !important;
+}
+
+.formBusy > *:not(.formFoot)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--r-12);
+  background: linear-gradient(
+    90deg,
+    #eeecfb 20%,
+    #dcd9f6 50%,
+    #eeecfb 80%
+  );
+  background-size: 300% 100%;
+  animation: formShimmer 1.5s linear infinite;
+}
+
+@keyframes formShimmer {
+  from {
+    background-position: 150% 0;
+  }
+  to {
+    background-position: -150% 0;
+  }
+}

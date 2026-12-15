@@ -60,7 +60,13 @@ async function unwrap<T>(response: Response): Promise<T> {
  */
 export const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || "http://localhost:8080/api/v1").replace(/\/+$/, "");
 
+import { trackRequest } from "./apiActivity";
+
 async function send<T>(method: string, path: string, body?: unknown): Promise<T> {
+  return trackRequest(method === "GET" ? "read" : "write", () => sendNow<T>(method, path, body));
+}
+
+async function sendNow<T>(method: string, path: string, body?: unknown): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     method,
     headers: body === undefined ? undefined : { "content-type": "application/json" },
@@ -83,13 +89,14 @@ export const api = {
   del: <T>(path: string) => send<T>("DELETE", path),
 
   /** Uploads go as multipart, so they bypass the JSON body helper. */
-  upload: async <T>(path: string, form: FormData): Promise<T> => {
-    const response = await fetch(`${API_BASE}${path}`, {
-      method: "POST",
-      body: form,
-      credentials: "include",
-      cache: "no-store",
-    });
-    return unwrap<T>(response);
-  },
+  upload: <T>(path: string, form: FormData): Promise<T> =>
+    trackRequest("write", async () => {
+      const response = await fetch(`${API_BASE}${path}`, {
+        method: "POST",
+        body: form,
+        credentials: "include",
+        cache: "no-store",
+      });
+      return unwrap<T>(response);
+    }),
 };

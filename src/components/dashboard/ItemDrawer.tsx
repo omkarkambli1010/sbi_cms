@@ -90,6 +90,7 @@ export default function ItemDrawer({
         open={open}
         title={title}
         onRequestClose={requestClose}
+        busy={saving}
         footer={
           <>
             <button type="button" className={styles.secondary} onClick={requestClose}>

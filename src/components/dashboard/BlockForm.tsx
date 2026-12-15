@@ -66,7 +66,7 @@ export default function BlockForm({
   }
 
   return (
-    <div className={styles.form}>
+    <div className={`${styles.form} ${busy ? styles.formBusy : ""}`} aria-busy={busy || undefined}>
       {title ? <h2 className={styles.fieldsetTitle}>{title}</h2> : null}
       {note ? <p className={styles.fieldsetNote}>{note}</p> : null}
 

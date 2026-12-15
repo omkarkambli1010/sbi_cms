@@ -70,3 +70,37 @@
   font-size: 13px;
   font-weight: 500;
 }
+
+/* Page-shaped skeleton, shown while a screen loads on navigation. */
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.crumb {
+  width: 90px;
+  height: 14px;
+}
+
+.title {
+  width: min(360px, 70%);
+  height: 34px;
+}
+
+.tabs {
+  display: flex;
+  gap: 8px;
+}
+
+.tab {
+  width: 84px;
+  height: 36px;
+  border-radius: var(--r-8);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bar {
+    animation-duration: 4s;
+  }
+}

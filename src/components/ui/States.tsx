@@ -15,6 +15,21 @@ export function Skeleton({ rows = 4 }: { rows?: number }) {
   );
 }
 
+/** A page-shaped placeholder: heading, tabs and a list, in the dashboard's own layout. */
+export function PageSkeleton() {
+  return (
+    <div className={styles.page} role="status" aria-busy="true" aria-label="Loading">
+      <div className={`${styles.bar} ${styles.crumb}`} aria-hidden="true" />
+      <div className={`${styles.bar} ${styles.title}`} aria-hidden="true" />
+      <div className={styles.tabs} aria-hidden="true">
+        <div className={`${styles.bar} ${styles.tab}`} />
+        <div className={`${styles.bar} ${styles.tab}`} />
+      </div>
+      <Skeleton rows={5} />
+    </div>
+  );
+}
+
 export function EmptyState({
   title,
   body,
